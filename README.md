@@ -45,9 +45,9 @@ make build
 ### 部署与启用
 
 1. **停用其他 Codex 调度插件。** CPA 同一时间仅允许一个调度插件生效。若此前安装过类似插件（如 `codex-quota-scheduler`），请将其 `enabled` 设为 `false` 或移除对应的 `.so`。部分调度插件即使不负责调度，仍会监听用量或拦截请求，务必彻底停用。
-2. **放置插件文件。** 将 `dist/codex-reorder.so` 复制到 CPA 插件目录（CPA 优先扫描 `plugins/linux/amd64/`，其次为 `plugins/`）。插件 ID 由文件名决定，`codex-reorder.so` 与 `codex-reorder-v0.6.7.so` 均识别为 `codex-reorder`。`config.yaml` 中未声明其配置时不会加载，因此可以先放文件、后启用。
+2. **放置插件文件。** 将 `dist/codex-reorder.so` 复制到 CPA 插件目录（CPA 优先扫描 `plugins/linux/amd64/`，其次为 `plugins/`）。插件 ID 由文件名决定，`codex-reorder.so` 与 `codex-reorder-v0.6.8.so` 均识别为 `codex-reorder`。`config.yaml` 中未声明其配置时不会加载，因此可以先放文件、后启用。
 3. **合并配置。** 参考 [config.example.yaml](config.example.yaml)，将 `plugins.configs.codex-reorder` 配置段写入 CPA 的 `config.yaml`。CPA 会自动热重载，无需重启。
-4. **验证加载。** CPA 日志应出现 `codex-reorder 0.6.7 configured: order=...`；如有配置告警，会紧随一条 `codex-reorder config:` 输出。
+4. **验证加载。** CPA 日志应出现 `codex-reorder 0.6.8 configured: order=...`；如有配置告警，会紧随一条 `codex-reorder config:` 输出。
 5. **访问面板**：`https://<CPA地址>/v0/resource/plugins/codex-reorder/dashboard`，输入 CPA 管理密钥即可查看实时状态。
 
 > **切换提示**
@@ -158,7 +158,7 @@ make build
 - **开窗设置**：自动开窗的全部参数，输入时即时校验格式，保存流程同上。
 - **运维操作**：全局**刷新额度**，以及每个账号的**查询**、**立即开窗**按钮。
 - **会话绑定**：每个会话所绑账号、绑定时长、闲置时长、剩余 TTL、请求数与成功数。
-- **决策日志**：面板增量获取最近 300 条调度决策，支持按会话标识筛选，展开时读取当时的排名。相同 trace 和候选条件下连续的保留绑定记录合并显示。0.6.7 起的新决策附带当时的换号诊断；升级前的状态文件仅保留原有信息。
+- **决策日志**：面板增量获取最近 300 条调度决策，支持按会话标识筛选，展开时读取当时的排名。相同 trace 和候选条件下连续的保留绑定记录合并显示。0.6.8 起的新决策附带当时的换号诊断；升级前的状态文件仅保留原有信息。
 
 **安全模型**：CPA 的插件资源路径（`/v0/resource/...`）**无需认证即可访问**，因此面板 HTML 本身只是空壳，不含任何业务数据；所有数据拉取、预览、保存与查询均经由需要管理密钥的 Management API 完成。能在面板上保存设置的人，本就能修改 CPA 的全部配置，面板不会放大任何权限。管理密钥仅保存在当前标签页的 `sessionStorage` 中，关闭即清除；会话 ID 仅存哈希，不记录原文。
 

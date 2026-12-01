@@ -20,7 +20,7 @@ import (
 
 const (
 	pluginName    = "codex-reorder"
-	pluginVersion = "0.6.7"
+	pluginVersion = "0.6.8"
 	pluginAuthor  = "cpa-codex-reorder"
 	// pluginRepository must be non-empty: CPA rejects plugins without a repository URL.
 	pluginRepository = "https://github.com/Ca11back/cpa-codex-reorder"
