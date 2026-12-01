@@ -501,7 +501,7 @@ func TestAPIKeysAreLeftToCPA(t *testing.T) {
 	}
 	// Usage served by a key does not create an account.
 	call(t, pluginabi.MethodUsageHandle, pluginapi.UsageRecord{Provider: "codex", AuthID: "codex:apikey:k1", AuthType: "apikey"})
-	for _, a := range buildState().Accounts {
+	for _, a := range buildState(nil).Accounts {
 		if strings.Contains(a.ID, ":apikey:") {
 			t.Fatalf("key tracked as account: %+v", a)
 		}
@@ -634,7 +634,7 @@ func TestProbeRecordsQueryResults(t *testing.T) {
 	if resp := mgmtCall(t, http.MethodGet, probePath, "", ""); resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("GET probe: %d", resp.StatusCode)
 	}
-	for _, a := range buildState().Accounts {
+	for _, a := range buildState(nil).Accounts {
 		if a.ID == "b.json" && (a.Weekly == nil || a.Weekly.UsedPercent != 42) {
 			t.Fatalf("state not updated: %+v", a)
 		}
@@ -728,7 +728,7 @@ func TestManualWarmupSendsPinnedRequest(t *testing.T) {
 		body["input"] == "" || body["stream"] != false || reasoning["effort"] != "low" {
 		t.Fatalf("request: %+v body %s", req, req.Body)
 	}
-	for _, a := range buildState().Accounts {
+	for _, a := range buildState(nil).Accounts {
 		if a.ID == "a.json" && a.WarmupLastResult != reorder.WarmupSent {
 			t.Fatalf("result not recorded: %+v", a)
 		}
@@ -812,5 +812,37 @@ func TestStatsClock(t *testing.T) {
 	want := []bool{true, false, false, false, true}
 	if fmt.Sprint(kinds) != fmt.Sprint(want) {
 		t.Fatalf("lines = %v, want %v", kinds, want)
+	}
+}
+
+func TestDashboardHistoryCursorAndDecisionDetails(t *testing.T) {
+	resetPlugin(t, nil)
+	query := url.Values{"view": {"dashboard"}}
+	call(t, pluginabi.MethodSchedulerPick, pickRequest("codex", "example", codexCandidate("a")))
+	initial := buildState(query)
+	if !initial.HistoryReset || initial.HistorySize != 1 || !initial.Decisions[0].HasRanking || len(initial.Decisions[0].Ranking) != 0 {
+		t.Fatal("expected one compact decision", initial.Decisions)
+	}
+	query.Set("after", strconv.FormatInt(initial.Decisions[0].ID, 10))
+	call(t, pluginabi.MethodSchedulerPick, pickRequest("codex", "example", codexCandidate("b")))
+	delta := buildState(query)
+	if delta.HistoryReset || len(delta.Decisions) != 1 || delta.Decisions[0].Kind != reorder.KindRebind || delta.Decisions[0].Failover == nil {
+		t.Fatal("expected rebind diagnostics", delta.Decisions)
+	}
+	id := delta.Decisions[0].ID
+	d, ok := engine.DecisionByID(id)
+	if !ok || len(d.Ranking) != 1 || d.Failover.BoundOffered {
+		t.Fatal("detail lookup", d)
+	}
+	query.Set("after", strconv.FormatInt(id, 10))
+	if st := buildState(query); len(st.Decisions) != 0 || st.HistoryReset {
+		t.Fatal("unchanged history resent")
+	}
+	query.Set("after", "1")
+	if st := buildState(query); !st.HistoryReset || len(st.Decisions) != 2 {
+		t.Fatal("expired cursor did not reset history")
+	}
+	if st := buildState(nil); len(st.Decisions[0].Ranking) != 1 {
+		t.Fatal("default API lost its ranking")
 	}
 }

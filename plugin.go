@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -512,7 +513,18 @@ func handleManagement(raw []byte) ([]byte, error) {
 	path := strings.TrimRight(strings.TrimSpace(req.Path), "/")
 	switch {
 	case strings.HasSuffix(path, statePath):
-		return jsonResponse(http.StatusOK, buildState())
+		if rawID := req.Query.Get("decision_id"); rawID != "" {
+			id, err := strconv.ParseInt(rawID, 10, 64)
+			if err != nil || id <= 0 {
+				return jsonResponse(http.StatusBadRequest, map[string]string{"error": "invalid decision ID"})
+			}
+			d, ok := engine.DecisionByID(id)
+			if !ok {
+				return jsonResponse(http.StatusNotFound, map[string]string{"error": "decision expired"})
+			}
+			return jsonResponse(http.StatusOK, d)
+		}
+		return jsonResponse(http.StatusOK, buildState(req.Query))
 	case strings.HasSuffix(path, previewPath):
 		if !strings.EqualFold(req.Method, http.MethodPost) {
 			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "use POST"})
@@ -588,17 +600,19 @@ type stateAccount struct {
 }
 
 type stateResponse struct {
-	Plugin     string                `json:"plugin"`
-	Version    string                `json:"version"`
-	HostError  string                `json:"host_error,omitempty"`
-	Now        time.Time             `json:"now"`
-	Config     reorder.ConfigView    `json:"config"`
-	NextReason string                `json:"next_reason,omitempty"`
-	NextBy     string                `json:"next_decided_by,omitempty"`
-	Accounts   []stateAccount        `json:"accounts"`
-	Sessions   []reorder.SessionView `json:"sessions"`
-	Decisions  []reorder.Decision    `json:"decisions"`
-	Warmup     reorder.WarmupStatus  `json:"warmup"`
+	HistoryReset bool                  `json:"history_reset,omitempty"`
+	HistorySize  int                   `json:"history_size,omitempty"`
+	Plugin       string                `json:"plugin"`
+	Version      string                `json:"version"`
+	HostError    string                `json:"host_error,omitempty"`
+	Now          time.Time             `json:"now"`
+	Config       reorder.ConfigView    `json:"config"`
+	NextReason   string                `json:"next_reason,omitempty"`
+	NextBy       string                `json:"next_decided_by,omitempty"`
+	Accounts     []stateAccount        `json:"accounts"`
+	Sessions     []reorder.SessionView `json:"sessions"`
+	Decisions    []reorder.Decision    `json:"decisions"`
+	Warmup       reorder.WarmupStatus  `json:"warmup"`
 }
 
 type hostAuthList struct {
@@ -636,7 +650,7 @@ func hostAccounts() (map[string]pluginapi.HostAuthFileEntry, map[string]bool, []
 	return entries, known, offered, nil
 }
 
-func buildState() stateResponse {
+func buildState(query url.Values) stateResponse {
 	resp := stateResponse{Plugin: pluginName, Version: pluginVersion}
 	hostEntries, hostKnown, offered, err := hostAccounts()
 	if err != nil {
@@ -651,7 +665,21 @@ func buildState() stateResponse {
 	resp.Warmup = snap.Warmup
 	// The dashboard shows the latest decisions only; sending all of them every
 	// refresh would multiply the response size.
-	if len(snap.Decisions) > stateDecisionLimit {
+	if query.Get("view") == "dashboard" {
+		resp.HistorySize = len(snap.Decisions)
+		cursor, _ := strconv.ParseInt(query.Get("after"), 10, 64)
+		resp.HistoryReset = true
+		for i := range snap.Decisions {
+			d := &snap.Decisions[i]
+			if d.ID == cursor {
+				snap.Decisions = snap.Decisions[:i]
+				resp.HistoryReset = false
+				break
+			}
+			d.HasRanking = len(d.Ranking) > 0
+			d.Ranking = nil
+		}
+	} else if len(snap.Decisions) > stateDecisionLimit {
 		snap.Decisions = snap.Decisions[:stateDecisionLimit]
 	}
 	resp.Decisions = snap.Decisions

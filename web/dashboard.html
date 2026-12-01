@@ -99,6 +99,52 @@
   .nolimit { display: inline-flex; gap: 4px; align-items: center; margin-right: 6px; cursor: pointer; }
   input:disabled { opacity: .45; }
   #warmupEditor { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 4px; }
+  [hidden] { display: none !important; }
+  main > section { min-width: 0; }
+  #overview { display: grid; grid-template-columns: repeat(2,minmax(95px,.6fr)) repeat(2,minmax(180px,1.5fr)); gap: 14px; }
+  #overview div { min-width: 0; }
+  #overview small, .metric-label { display: block; color: var(--muted); }
+  #overview strong { display: block; margin-top: 3px; font-size: 16px; overflow-wrap: anywhere; }
+  #overview .number { font-size: 22px; }
+  #settings { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+  #settings > summary { font-weight: 600; }
+  #config { margin-top: 10px; }
+  .link-btn { background: none; border: 0; color: var(--accent); padding: 2px 0; text-align: left; font: inherit; }
+  .timeline { list-style: none; margin: 0; padding: 0; }
+  .timeline > li { padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .timeline > li:last-child { border-bottom: 0; }
+  .timeline .attempts { padding-left: 16px; border-left: 2px solid var(--line); }
+  .timeline .attempts > div { margin: 8px 0; }
+  .timeline summary { padding: 4px 0; }
+  #sessionFilter { width: 15ch; }
+  .account-list { container-type: inline-size; }
+  .mobile-label { display: none; }
+  @media (max-width: 700px) {
+    main { padding: 10px; gap: 10px; }
+    header { padding: 8px 12px; gap: 4px; }
+    header .row { gap: 6px; }
+    input[type=password] { max-width: 56vw; }
+    section { padding: 10px 12px; }
+    #overview { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 14px; }
+    #overview strong { font-size: 14px; }
+    #overview .number { font-size: 20px; }
+    .wform, .cmp { grid-template-columns: minmax(0,1fr); }
+  }
+  @container (max-width: 700px) {
+    .account-table { display: block; min-width: 0; }
+    .account-table > thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    .account-table > tbody { display: block; }
+    .account-table > tbody > .clickable { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+    .account-table > tbody > .clickable > td { padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+    .account-table .clickable > td:first-child, .account-table .clickable:not(.expanded) > td:nth-child(n+6) { display: none; }
+    .account-table .clickable > td:nth-child(5) { grid-column: 1; grid-row: 2; }
+    .account-table .clickable > td:nth-child(4) { grid-column: 2; grid-row: 2; }
+    .account-table .clickable > td:nth-child(n+6) { grid-column: 1 / -1; }
+    .mobile-label { display: inline; font-size: 12px; color: var(--muted); margin-right: 4px; }
+    .account-table .name, .account-table .mono { overflow-wrap: anywhere; }
+    .account-table .sub, .account-table .sub > td { display: block; overflow-x: auto; max-width: 100%; padding: 3px; }
+    .account-table .bar { max-width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -109,37 +155,42 @@
       <input id="key" type="password" placeholder="CPA 管理密钥" autocomplete="off">
       <button id="save" type="submit" class="primary">连接</button>
     </form>
+    <button id="disconnect" type="button" hidden>断开</button>
     <button id="toggle" type="button">暂停刷新</button>
     <span id="status" class="muted"></span>
   </div>
 </header>
 <main>
   <section>
-    <div class="chips" id="config"></div>
-    <p class="hint" id="orderHint"></p>
+    <div id="overview"></div>
     <p class="hint" id="nextReason"></p>
     <div id="warnings"></div>
     <p class="hint err" id="hostError"></p>
+    <details id="settings"><summary>调度设置</summary>
+    <div class="chips" id="config"></div>
+    <p class="hint" id="orderHint"></p>
     <div class="actions"><button id="editToggle" type="button">编辑排序</button><button id="warmupToggle" type="button">开窗设置</button></div>
     <div id="editor" hidden></div>
-    <div id="warmupEditor" hidden></div>
+    <div id="warmupEditor" hidden></div></details>
   </section>
   <section>
     <div class="sec-head">
-      <h2>账号（按下一个新会话的分配顺序）</h2>
+      <h2>账号分配顺序</h2>
       <button id="probeAll" type="button" title="经 CPA 的 api-call 逐个查询各账号的额度（走账号自己的代理），10 分钟内已有数据的账号跳过">刷新额度</button>
       <span id="probeStatus" class="hint" style="margin:0"></span>
     </div>
     <ul id="probeLog" hidden></ul>
-    <div id="accounts" class="empty">输入管理密钥后加载。</div>
+    <div class="account-list"><div id="accounts" class="empty">输入管理密钥后加载。</div></div>
   </section>
   <section>
     <h2>会话绑定</h2>
     <div id="sessions" class="empty"></div>
   </section>
   <section>
-    <h2>分配记录 <small class="muted">（新会话、改绑、带前缀模型的请求；粘性命中不记录）</small></h2>
-    <div id="decisions" class="empty"></div>
+    <div class="sec-head"><h2>分配时间线</h2>
+      <label>会话 <input type="search" id="sessionFilter" placeholder="筛选会话标识"></label>
+      <span class="hint">最近 300 条分配决策，粘性命中仅计数</span></div>
+    <ol id="historyList" class="timeline"></ol><div id="historyEmpty" class="empty"></div>
   </section>
 </main>
 <script>
@@ -184,12 +235,20 @@
     return `<div class="name">${esc(main)}</div>${sub}`;
   }
 
+  function exhaustedWindows(a, now) {
+    return [[a.short, "5 小时"], [a.weekly, "周额度"]]
+      .filter(([w]) => w && new Date(w.reset_at) > now && w.used_percent >= 100)
+      .map(([, label]) => label).join("、");
+  }
+
   function accountStatus(a, now) {
     if (!a.in_host && a.order === 0) return `<span class="badge b-muted">已不在 CPA</span>`;
     if (a.disabled || String(a.status).toLowerCase() === "disabled") return `<span class="badge b-bad">已禁用</span>`;
-    if (isSet(a.next_retry_after) && new Date(a.next_retry_after) > now) return `<span class="badge b-warn">冷却至 ${esc(fmtTime(a.next_retry_after))}</span>`;
-    if (a.unavailable) return `<span class="badge b-warn">不可用</span>`;
-    if (a.exhausted) return `<span class="badge b-bad">额度用尽</span>`;
+    const exhausted = exhaustedWindows(a, now);
+    const quota = a.exhausted ? `<span class="badge b-bad">${exhausted || "额度"}耗尽</span>` : "";
+    if (isSet(a.next_retry_after) && new Date(a.next_retry_after) > now) return `<span class="badge b-warn">冷却至 ${esc(fmtTime(a.next_retry_after))}</span> ${quota}`;
+    if (a.unavailable) return `<span class="badge b-warn">不可用</span> ${quota}`;
+    if (quota) return quota;
     return `<span class="badge b-ok">可用</span>`;
   }
 
@@ -313,17 +372,17 @@
       const order = a.order > 0 ? `<span class="order ${a.order === 1 ? "next" : ""}">${a.order}</span>` : `<span class="muted">—</span>`;
       const sessions = byAccount[a.id] || [];
       const open = expanded.has(a.id);
-      let html = `<tr class="clickable" data-id="${esc(a.id)}">
+      let html = `<tr class="clickable ${open ? "expanded" : ""}" data-id="${esc(a.id)}">
         <td>${order}</td>
-        <td>${accountName(a)}</td>
+        <td><button class="link-btn" type="button" aria-expanded="${open}" data-expand="${esc(a.id)}" aria-label="${esc(nameOf(a.id))}账号详情">${esc(nameOf(a.id))} ${open ? "▴" : "▾"}</button>${nameOf(a.id) !== a.id ? `<div class="muted mono">${esc(a.id)}</div>` : ""}</td>
         <td>${accountStatus(a, now)}${a.priority ? `<div class="muted">优先级 ${esc(a.priority)}</div>` : ""}</td>
-        <td><span class="load">${esc(a.active_sessions)}</span>${sessions.length ? `<div class="muted">${open ? "收起" : "展开"}会话</div>` : ""}</td>
-        <td>${weeklyCell(a, now)}</td>
-        <td>${urgencyCell(a, coef)}</td>
-        <td>${shortCell(a, now)}${imageLine(a, now)}</td>
-        <td>${esc(since(a.last_assigned_at, now))}${isSet(a.last_assigned_at) ? " 前" : ""}<div class="muted">累计 ${esc(a.assignments || 0)} 次</div></td>
-        <td>${a.last_failure_status ? `<span class="badge b-warn">${esc(a.last_failure_status)}</span><div class="muted">${esc(since(a.last_failure_at, now))}前</div>` : `<span class="muted">—</span>`}</td>
-        <td>${probeCell(a, now)}</td>
+        <td><span class="mobile-label">会话</span><span class="load">${esc(a.active_sessions)}</span>${sessions.length ? `<div class="muted">${open ? "收起" : "展开"}会话</div>` : ""}</td>
+        <td><span class="mobile-label">周额度</span>${weeklyCell(a, now)}</td>
+        <td><span class="mobile-label">紧迫度</span>${urgencyCell(a, coef)}</td>
+        <td><span class="mobile-label">5 小时 / 生图</span>${shortCell(a, now)}${imageLine(a, now)}</td>
+        <td><span class="mobile-label">最近分配</span>${esc(since(a.last_assigned_at, now))}${isSet(a.last_assigned_at) ? " 前" : ""}<div class="muted">累计 ${esc(a.assignments || 0)} 次</div></td>
+        <td><span class="mobile-label">最近失败</span>${a.last_failure_status ? `<span class="badge b-warn">${esc(a.last_failure_status)}</span><div class="muted">${esc(since(a.last_failure_at, now))}前</div>` : `<span class="muted">—</span>`}</td>
+        <td><span class="mobile-label">额度查询</span>${probeCell(a, now)}</td>
       </tr>`;
       if (open && sessions.length) {
         html += `<tr class="sub"><td colspan="10">${sessionTable(sessions, now, false)}</td></tr>`;
@@ -331,8 +390,8 @@
       return html;
     });
     $("accounts").className = "";
-    $("accounts").innerHTML = rows.length ? `<table><thead><tr>
-      <th>顺序</th><th>账号</th><th>${headerFor(order, ["priority"], "状态")}</th><th>${headerFor(order, ["sessions"], "活跃会话")}</th><th>${headerFor(order, ["unopened_first", "unopened_last", "reset", "remaining"], "周额度")}</th><th>${headerFor(order, ["urgency"], "紧迫度（折算到期）")}</th><th>5h / 生图（仅展示）</th><th>最近分配</th><th>最近失败</th><th>额度查询</th>
+    $("accounts").innerHTML = rows.length ? `<table class="account-table"><thead><tr>
+      <th>顺序</th><th>账号</th><th>${headerFor(order, ["priority"], "状态")}</th><th>${headerFor(order, ["sessions"], "活跃会话")}</th><th>${headerFor(order, ["unopened_first", "unopened_last", "reset", "remaining"], "周额度")}</th><th>${headerFor(order, ["urgency"], "紧迫度（折算到期）")}</th><th>5 小时 / 生图</th><th>最近分配</th><th>最近失败</th><th>额度查询</th>
     </tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty">还没有 Codex 账号。</div>`;
   }
 
@@ -345,7 +404,7 @@
     const rows = sessions.map((s) => {
       const acct = withAccount ? `<td>${esc(nameOf(s.auth_id))}</td>` : "";
       return `<tr>
-        <td class="mono">${esc(s.session)}${s.parent ? `<div class="muted" title="客户端报告的父会话">父 ${esc(s.parent)}</div>` : ""}</td>${acct}
+        <td class="mono"><button class="link-btn" data-session="${esc(s.session)}">${esc(s.session)}</button>${s.parent ? `<div class="muted" title="客户端报告的父会话">父 ${esc(s.parent)}</div>` : ""}</td>${acct}
         <td>${esc(since(s.bound_at, now))}<div class="muted">${esc(fmtTime(s.bound_at))} 起</div></td>
         <td>${esc(since(s.last_seen_at, now))}</td>
         <td>${esc(until(s.expires_at, now))}</td>
@@ -368,32 +427,127 @@
     held: ["无可换账号", "b-warn"], image: ["生图轮询", "b-muted"],
   };
 
-  function renderDecisions(data, now) {
-    const list = data.decisions || [];
-    if (!list.length) { $("decisions").className = "empty"; $("decisions").innerHTML = "还没有记录。"; return; }
-    const rows = list.slice(0, 150).map((d) => {
-      const [label, cls] = KIND[d.kind] || [d.kind, "b-muted"];
-      const target = d.from_auth_id ? `${esc(nameOf(d.from_auth_id))} → <b>${esc(nameOf(d.auth_id))}</b>` : `<b>${esc(nameOf(d.auth_id))}</b>`;
-      let ranking = "";
-      if (d.ranking && d.ranking.length) {
-        const items = d.ranking.map((r, i) => `<li>${i + 1}. ${esc(nameOf(r.auth_id))} · 活跃 ${esc(r.load)} · ${r.opened ? "周额度 " + esc(fmtTime(r.reset_at)) + " 重置" : "周额度未开窗"} · 剩余 ${esc(Math.round(r.remaining_percent))}%${r.multiplier && r.multiplier !== 1 ? " ×" + esc(r.multiplier) : ""} · 紧迫度 ${esc(fmtTime(r.urgency_at))}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度用尽" : ""}</li>`).join("");
-        ranking = `<details><summary>当时的排序</summary><ol style="margin:4px 0;padding-left:18px;list-style:none">${items}</ol></details>`;
-      }
-      return `<tr>
-        <td class="muted" title="${esc(d.at)}">${esc(fmtTime(d.at))}<div>${esc(since(d.at, now))}前</div></td>
-        <td><span class="badge ${cls}">${esc(label)}</span></td>
-        <td class="mono">${esc(d.session || "")}</td>
-        <td>${target}</td>
-        <td>${esc(d.reason)}${d.decided_by ? `<div class="muted">决定规则：${esc(FIELD[d.decided_by] || DECIDED[d.decided_by] || d.decided_by)}</div>` : ""}${ranking}</td>
-      </tr>`;
-    });
-    $("decisions").className = "";
-    $("decisions").innerHTML = `<table><thead><tr><th>时间</th><th>类型</th><th>会话</th><th>账号</th><th>原因</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  let history = [];
+  let historyCursor = "";
+  let sessionFilter = "";
+
+  function diagnosis(d) {
+    const f = d.failover;
+    if (!f) return ["rebind", "held", "pinned"].includes(d.kind) ? "此记录未保存候选诊断" : "";
+    const facts = [f.candidates + " 个候选", f.bound_offered ? "候选包含原账号" : "CPA 未提供原账号"];
+    if (f.pinned) facts.push("宿主锁定账号");
+    const windows = (f.exhausted_windows || []).map(w => w === "5h" ? "5 小时" : w === "weekly" ? "周额度" : w);
+    if (windows.length) facts.push("原账号" + windows.join("、") + "耗尽");
+    if (f.trace_id) facts.push("Trace " + f.trace_id);
+    else if (f.request_id) facts.push("请求 " + f.request_id);
+    return facts.join(" · ");
   }
+
+  function decisionNode(d) {
+    const node = document.createElement("div");
+    const [label, cls] = KIND[d.kind] || [d.kind, "b-muted"];
+    const from = d.from_auth_id ? esc(nameOf(d.from_auth_id)) + " → " : "";
+    const reason = d.failover && !d.failover.bound_offered && d.kind === "rebind" && !d.failover.exhausted_windows?.length
+      ? "CPA 本次未提供原账号，按当前候选重新分配。" : d.reason;
+    node.innerHTML = `<div class="row"><time title="${esc(d.at)}">${esc(new Date(d.at).toLocaleString())}</time>
+      <span class="badge ${cls}">${esc(label)}</span><b>${from}${esc(nameOf(d.auth_id))}</b>
+      ${d.session ? `<button class="link-btn mono" data-session="${esc(d.session)}">${esc(d.session)}</button>` : ""}</div>
+      <div>${esc(reason)}</div><div class="muted">${esc([d.model, diagnosis(d)].filter(Boolean).join(" · "))}</div>
+      ${d.has_ranking ? '<details><summary>当时的排序</summary><div class="ranks"></div></details>' : ""}`;
+    const details = node.querySelector("details");
+    if (details) {
+      let loaded = false;
+      details.addEventListener("toggle", async () => {
+        if (!details.open || loaded) return;
+        loaded = true;
+        const box = details.querySelector(".ranks");
+        box.textContent = "正在读取…";
+        try {
+          const resp = await fetch(stateURL + "?decision_id=" + encodeURIComponent(d.id), { headers: authHeaders(), cache: "no-store" });
+          if (!resp.ok) throw new Error(resp.status === 404 ? "记录已过期" : "HTTP " + resp.status);
+          const record = await resp.json();
+          const rows = (record.ranking || []).map(r => `<li>${esc(nameOf(r.auth_id))} · 活跃 ${esc(r.load)} · 周额度剩余 ${esc(Math.round(r.remaining_percent))}%${r.multiplier > 1 ? " ×" + esc(r.multiplier) : ""} · ${r.opened ? esc(fmtTime(r.reset_at)) + " 重置" : "未开窗"} · 紧迫度 ${esc(fmtTime(r.urgency_at))}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度耗尽" : ""}</li>`);
+          box.innerHTML = `<div class="muted">决定规则 · ${esc(FIELD[d.decided_by] || DECIDED[d.decided_by] || d.decided_by || "—")}</div><ol>${rows.join("")}</ol>`;
+        } catch (e) {
+          loaded = false;
+          box.textContent = "读取失败：" + e.message + "。收起后可重试。";
+        }
+      });
+    }
+    return node;
+  }
+
+  // Keep existing attempt nodes in place, including their native details and focus.
+  function syncNodes(parent, entries, make, update) {
+    const existing = new Map(Array.from(parent.children, n => [n.dataset.key, n]));
+    let before = parent.firstElementChild;
+    for (const entry of entries) {
+      const node = existing.get(entry.key) || make(entry);
+      node.dataset.key = entry.key;
+      existing.delete(entry.key);
+      if (node !== before) parent.insertBefore(node, before);
+      before = node.nextElementSibling;
+      if (update) update(node, entry);
+    }
+    for (const node of existing.values()) node.remove();
+  }
+
+  function renderTimeline() {
+    const groups = [];
+    // Group only consecutive holds with identical routing facts on the same trace.
+    for (const d of history) {
+      if (sessionFilter && !(d.session || "").includes(sessionFilter)) continue;
+      const trace = d.kind === "held" && d.failover?.trace_id;
+      const signature = trace && JSON.stringify([trace, d.session, d.auth_id, d.from_auth_id, d.model, d.failover.candidates, d.failover.bound_offered, d.failover.pinned, d.failover.exhausted_windows]);
+      const prior = groups[groups.length - 1];
+      if (signature && prior?.signature === signature) {
+        prior.attempts.push(d);
+        prior.key = d.id;
+      } else groups.push({key: d.id, signature, attempts: [d]});
+    }
+    const list = $("historyList");
+    $("historyEmpty").hidden = groups.length > 0;
+    $("historyEmpty").textContent = sessionFilter ? "最近记录中没有匹配的会话。" : "暂无分配记录。";
+    syncNodes(list, groups, group => {
+      const li = document.createElement("li");
+      if (group.signature) li.innerHTML = '<details><summary></summary><div class="attempts"></div></details>';
+      else li.append(decisionNode(group.attempts[0]));
+      return li;
+    }, (li, group) => {
+      if (!group.signature) return;
+      const d = group.attempts[0];
+      li.querySelector("summary").textContent = fmtTime(d.at) + " · 宿主候选受限，保留绑定 × " + group.attempts.length + " · " + nameOf(d.auth_id);
+      syncNodes(li.querySelector(".attempts"), group.attempts.map(d => ({key:d.id, decision:d})), e => decisionNode(e.decision));
+    });
+  }
+
+  function acceptHistory(data) {
+    const delta = data.decisions || [];
+    if (!data.history_reset && !delta.length) return;
+    history = (data.history_reset ? delta : delta.concat(history)).slice(0, data.history_size || 0);
+    historyCursor = history[0]?.id || "";
+    renderTimeline();
+  }
+
+  $("sessionFilter").addEventListener("input", e => {
+    sessionFilter = e.target.value.trim().toLowerCase();
+    renderTimeline();
+  });
+  document.addEventListener("click", e => {
+    const btn = e.target.closest("button[data-session]");
+    if (!btn) return;
+    sessionFilter = btn.dataset.session;
+    $("sessionFilter").value = sessionFilter;
+    renderTimeline();
+    $("sessionFilter").focus();
+  });
 
   function render(data) {
     last = data;
     const now = new Date(data.now);
+    const focused = document.activeElement;
+    const focusArea = focused?.closest("#accounts, #sessions, #overview");
+    const action = focusArea && ["expand", "probe", "warmup", "session"].find(key => focused.dataset[key]);
     $("version").textContent = "v" + data.version;
     const c = data.config;
     const order = c.order || [];
@@ -410,12 +564,22 @@
     ].map((t) => `<span class="chip">${t}</span>`).join("");
     $("orderHint").innerHTML = "新会话排序：" + (order.length ? order.map((f, i) => `${RANK_MARK[i] || i + 1} ${esc(FIELD[f] || f)}`).join(" → ") : "（未配置，按最久未分配轮流）") +
       "。靠前的先比，打平才比下一条；已知额度用尽的账号固定排最后。已有会话在粘性有效期内固定在原账号，不参与排序。";
-    $("nextReason").textContent = data.next_reason ? "下一个新会话：" + nameOf((data.accounts || []).find((a) => a.order === 1)?.id || "") + "，" + data.next_reason : "";
+    const accounts = data.accounts || [];
+    const available = accounts.filter(a => a.order > 0 && !a.exhausted).length;
+    const attention = accounts.filter(a => (a.in_host || a.order > 0) && !a.disabled && (a.exhausted || a.unavailable || new Date(a.next_retry_after) > now)).length;
+    const next = accounts.find(a => a.order === 1);
+    const recent = history.find(d => d.kind === "rebind");
+    $("overview").innerHTML = `<div><small>可用账号</small><strong class="number">${available}</strong></div>
+      <div><small>耗尽或不可用</small><strong class="number">${attention}</strong></div>
+      <div><small>预计下个新会话</small><strong>${next ? esc(nameOf(next.id)) : "无候选"}</strong></div>
+      <div><small>最近改绑</small>${recent ? `<button class="link-btn" data-session="${esc(recent.session)}">${esc(fmtTime(recent.at))} · ${esc(nameOf(recent.auth_id))}</button>` : "<strong>近期记录中无改绑</strong>"}</div>`;
+    $("nextReason").textContent = data.next_reason || "";
     $("warnings").innerHTML = (c.warnings || []).map((w) => `<p class="warn-line">⚠ 配置提醒：${esc(w)}</p>`).join("");
     $("hostError").textContent = data.host_error ? "读取 CPA 账号列表失败：" + data.host_error : "";
     renderAccounts(data, now);
     renderSessions(data, now);
-    renderDecisions(data, now);
+    if (action) focusArea.querySelector(`[data-${action}="${CSS.escape(focused.dataset[action])}"]`)?.focus({preventScroll:true});
+
   }
 
   // ---- ranking editor ----
@@ -1088,24 +1252,35 @@
   // hidden or a previous refresh is still running, so an idle or slow dashboard
   // costs CPA nothing extra.
   let loading = false;
+  let loadSerial = 0;
   async function load(force) {
     const key = sessionStorage.getItem(KEY_STORAGE) || "";
     if (!key) { $("status").textContent = "未连接"; return; }
     if (!force && (document.hidden || loading)) return;
     loading = true;
+    const serial = ++loadSerial;
     try {
-      const resp = await fetch(stateURL, { headers: { Authorization: "Bearer " + key }, cache: "no-store" });
+      const resp = await fetch(stateURL + "?view=dashboard&after=" + encodeURIComponent(historyCursor), { headers: { Authorization: "Bearer " + key }, cache: "no-store" });
+      if (serial !== loadSerial) return;
       if (resp.status === 401 || resp.status === 403) {
+        $("connect").hidden = false;
         $("status").innerHTML = `<span class="err">管理密钥无效</span>`;
         return;
       }
       if (!resp.ok) throw new Error("HTTP " + resp.status);
-      render(await resp.json());
+      const data = await resp.json();
+      if (serial !== loadSerial) return;
+      last = data;
+      acceptHistory(data);
+      render(data);
+      $("connect").hidden = true;
+      $("disconnect").hidden = false;
       $("status").textContent = "更新于 " + new Date().toLocaleTimeString();
     } catch (e) {
+      if (serial !== loadSerial) return;
       $("status").innerHTML = `<span class="err">加载失败：${esc(e.message)}</span>`;
     } finally {
-      loading = false;
+      if (serial === loadSerial) loading = false;
     }
   }
 
@@ -1126,6 +1301,10 @@
     load(true);
     schedule();
   });
+  $("disconnect").addEventListener("click", () => {
+    sessionStorage.removeItem(KEY_STORAGE);
+    location.reload();
+  });
   $("toggle").addEventListener("click", () => {
     paused = !paused;
     $("toggle").textContent = paused ? "继续刷新" : "暂停刷新";
@@ -1140,7 +1319,9 @@
     if (!tr) return;
     const id = tr.getAttribute("data-id");
     if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
-    if (last) render(last);
+    const keyboardButton = e.target.closest("[data-expand]");
+    if (last) renderAccounts(last, new Date(last.now));
+    if (keyboardButton) $("accounts").querySelector(`[data-expand="${CSS.escape(id)}"]`)?.focus({preventScroll:true});
   });
 
   if (sessionStorage.getItem(KEY_STORAGE)) { load(); }

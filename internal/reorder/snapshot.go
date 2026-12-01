@@ -186,6 +186,18 @@ func (e *Engine) Snapshot(offered []Candidate, hostKnown map[string]bool) Snapsh
 	return snap
 }
 
+// DecisionByID returns an immutable historical record without listing host accounts.
+func (e *Engine) DecisionByID(id int64) (Decision, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := len(e.decisions) - 1; i >= 0; i-- {
+		if e.decisions[i].ID == id {
+			return e.decisions[i], true
+		}
+	}
+	return Decision{}, false
+}
+
 // accountViewLocked builds the dashboard view of one account (Order is left 0).
 func (e *Engine) accountViewLocked(acc *account, entry RankEntry, loads map[string]int) AccountView {
 	return AccountView{

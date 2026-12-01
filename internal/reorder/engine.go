@@ -407,7 +407,7 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 		e.assignLocked(choice, now)
 		e.rememberSelectionLocked(in.SelectionID, key, choice, now)
 		e.logLocked(Decision{At: now, Model: in.Model, Kind: KindPinned, Session: shortKey(key), AuthID: choice, FromAuthID: s.AuthID,
-			Reason: "带前缀的模型只能用对应前缀的账号，本次请求走它，会话绑定不变", DecidedBy: by, Ranking: ranking, failover: diagnostic})
+			Reason: "带前缀的模型只能用对应前缀的账号，本次请求走它，会话绑定不变", DecidedBy: by, Ranking: ranking, Failover: diagnostic})
 		return PickResult{AuthID: choice, Handled: true, Kind: KindPinned}
 	}
 
@@ -418,7 +418,7 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 		// other candidates, usually after the upstream 429 closes the connection.
 		e.rememberSelectionLocked(in.SelectionID, key, choice, now)
 		e.logLocked(Decision{At: now, Model: in.Model, Kind: KindHeld, Session: shortKey(key), AuthID: choice, FromAuthID: s.AuthID,
-			Reason: "原账号额度已用尽，当前候选没有可用额度，本次仍走原账号并保留绑定", DecidedBy: by, Ranking: ranking, failover: diagnostic})
+			Reason: "原账号额度已用尽，当前候选没有可用额度，本次仍走原账号并保留绑定", DecidedBy: by, Ranking: ranking, Failover: diagnostic})
 		return PickResult{AuthID: choice, Handled: true, Kind: KindHeld}
 	}
 
@@ -435,7 +435,7 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 	from := s.AuthID
 	s.AuthID = choice
 	s.BoundAt = now
-	e.logLocked(Decision{At: now, Model: in.Model, Kind: KindRebind, Session: shortKey(key), AuthID: choice, FromAuthID: from, Reason: reason + "；新账号：" + rankingReason(ranking, by), DecidedBy: by, Ranking: ranking, failover: diagnostic})
+	e.logLocked(Decision{At: now, Model: in.Model, Kind: KindRebind, Session: shortKey(key), AuthID: choice, FromAuthID: from, Reason: reason + "；新账号：" + rankingReason(ranking, by), DecidedBy: by, Ranking: ranking, Failover: diagnostic})
 	return PickResult{AuthID: choice, Handled: true, Kind: KindRebind}
 }
 
@@ -593,7 +593,17 @@ func (e *Engine) housekeepingLocked(now time.Time, force bool) {
 	}
 }
 
+// decisionID keeps cursors unique even when two picks share a timestamp.
+func decisionID(at time.Time, previous int64) int64 {
+	return max(at.UnixNano(), previous+1)
+}
+
 func (e *Engine) logLocked(d Decision) {
+	var previous int64
+	if n := len(e.decisions); n > 0 {
+		previous = e.decisions[n-1].ID
+	}
+	d.ID = decisionID(d.At, previous)
 	if len(d.Ranking) > maxRankingEntries {
 		d.Ranking = d.Ranking[:maxRankingEntries]
 	}

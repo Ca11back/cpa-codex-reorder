@@ -49,6 +49,7 @@ type RankEntry struct {
 
 // Decision is one entry of the decision log shown on the dashboard.
 type Decision struct {
+	ID         int64       `json:"id,string,omitempty"`
 	At         time.Time   `json:"at"`
 	Kind       string      `json:"kind"`
 	Session    string      `json:"session,omitempty"`
@@ -59,8 +60,9 @@ type Decision struct {
 	DecidedBy  string      `json:"decided_by,omitempty"`
 	Ranking    []RankEntry `json:"ranking,omitempty"`
 	// Lineage is set for new sessions that reported a parent or a subagent signal.
-	Lineage  *LineageView `json:"lineage,omitempty"`
-	failover *FailoverDetail
+	Lineage    *LineageView    `json:"lineage,omitempty"`
+	Failover   *FailoverDetail `json:"failover,omitempty"`
+	HasRanking bool            `json:"has_ranking,omitempty"` // Included in compact dashboard responses.
 }
 
 // Pseudo-fields reported by DecidedBy besides the configured order fields.

@@ -262,7 +262,7 @@ func pickEvent(d Decision) PickEvent {
 		DecidedBy: d.DecidedBy,
 		Reason:    d.Reason,
 		Lineage:   d.Lineage,
-		Failover:  d.failover,
+		Failover:  d.Failover,
 	}
 	for i, r := range d.Ranking {
 		if i == topEntries {

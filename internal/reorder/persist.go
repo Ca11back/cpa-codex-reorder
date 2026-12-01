@@ -88,6 +88,16 @@ func (e *Engine) LoadState() error {
 		e.warmup = *st.Warmup
 	}
 	e.decisions = append(st.Decisions, e.decisions...)
+	// Older snapshots have no decision IDs. Assign them in their stored order.
+	var previous int64
+	for i := range e.decisions {
+		d := &e.decisions[i]
+		if d.ID <= previous {
+			d.ID = decisionID(d.At, previous)
+			e.dirty = true
+		}
+		previous = d.ID
+	}
 	if len(e.decisions) > maxDecisions {
 		e.decisions = append([]Decision(nil), e.decisions[len(e.decisions)-maxDecisions:]...)
 	}
