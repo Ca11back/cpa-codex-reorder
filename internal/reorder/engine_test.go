@@ -624,6 +624,40 @@ func TestSnapshotPreviewOrder(t *testing.T) {
 	}
 }
 
+func TestSnapshotExcludesRecentlyRemovedAuthFileFromPreview(t *testing.T) {
+	e, _ := newTestEngine(t, nil)
+	const removed = "removed.json"
+	const apiKey = "codex:apikey:recent"
+	if res := pick(t, e, "existing-session", removed); res.AuthID != removed {
+		t.Fatalf("initial pick = %+v", res)
+	}
+	pick(t, e, "key-session", apiKey)
+	offered := []Candidate{{ID: "current.json"}}
+	known := map[string]bool{"current.json": true}
+	snap := e.Snapshot(offered, known)
+	orders := map[string]int{}
+	for _, a := range snap.Accounts {
+		orders[a.ID] = a.Order
+	}
+	if removedOrder, kept := orders[removed]; !kept || removedOrder != 0 || orders[apiKey] == 0 || orders["current.json"] == 0 {
+		t.Fatalf("unexpected account orders: %v", orders)
+	}
+	if recent := snap.Decisions[len(snap.Decisions)-1]; recent.AuthID != removed {
+		t.Fatalf("removed credential disappeared from decision history: %+v", recent)
+	}
+	for _, row := range e.Preview(e.Config(), offered, known).Current.Entries {
+		if row.AuthID == removed {
+			t.Fatalf("removed credential is still in preview: %+v", row)
+		}
+	}
+	for _, row := range e.Preview(e.Config(), nil, nil).Current.Entries {
+		if row.AuthID == removed {
+			return // With a failed host lookup, retain the recent candidate fallback.
+		}
+	}
+	t.Fatal("recent credential missing from preview while host list is unavailable")
+}
+
 func TestPreviewLeavesEngineUntouched(t *testing.T) {
 	e, _ := newTestEngine(t, nil)
 	seedWeekly(e, "A", t0.Add(10*time.Hour), 95)

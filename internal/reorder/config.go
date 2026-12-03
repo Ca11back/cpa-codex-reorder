@@ -1,6 +1,7 @@
 package reorder
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -56,6 +57,10 @@ type Config struct {
 	// QuotaProbeURL is the quota endpoint the dashboard queries through CPA's
 	// api-call. Not shown in the plugin settings; only tests change it.
 	QuotaProbeURL string
+	// WarmupManagementPort is CPA's local HTTP port for warmup checks.
+	WarmupManagementPort int
+	// WarmupAPIKeyFile contains the dedicated downstream key, if configured.
+	WarmupAPIKeyFile string
 	// StatsInterval is how often a stats analysis line is written to CPA's log
 	// (0 = never, the default). Pick, window_end, image_usage and other event
 	// lines are written regardless.
@@ -91,6 +96,7 @@ func DefaultConfig() Config {
 		SessionTTL:               defaultSessionTTL,
 		StatePath:                defaultStatePath,
 		QuotaProbeURL:            DefaultQuotaProbeURL,
+		WarmupManagementPort:     8317,
 		Warmup:                   DefaultWarmupConfig(),
 	}
 }
@@ -123,6 +129,12 @@ func (c Config) Summary() string {
 	if c.QuotaProbeURL != DefaultQuotaProbeURL {
 		summary += fmt.Sprintf(" quota_probe_url=%q", c.QuotaProbeURL)
 	}
+	if c.WarmupManagementPort != 8317 {
+		summary += fmt.Sprintf(" warmup_management_port=%d", c.WarmupManagementPort)
+	}
+	if c.WarmupAPIKeyFile != "" {
+		summary += " warmup_api_key_file=configured"
+	}
 	return summary + " " + c.Warmup.Summary()
 }
 
@@ -134,6 +146,8 @@ type rawConfig struct {
 	StatePath                 *string   `yaml:"state_path"`
 	ManageAPIKeys             *bool     `yaml:"manage_api_keys"`
 	QuotaProbeURL             *string   `yaml:"quota_probe_url"`
+	WarmupManagementPort      *int      `yaml:"warmup_management_port"`
+	WarmupAPIKeyFile          *string   `yaml:"warmup_api_key_file"`
 	StatsInterval             *string   `yaml:"stats_interval"`
 	WarmupEnabled             *bool     `yaml:"warmup_enabled"`
 	WarmupModel               *string   `yaml:"warmup_model"`
@@ -234,6 +248,15 @@ func parseOnto(cfg Config, raw []byte) (Config, error) {
 	}
 	if err := parseWarmup(&cfg.Warmup, &rc); err != nil {
 		return Config{}, err
+	}
+	if rc.WarmupManagementPort != nil {
+		if *rc.WarmupManagementPort < 1 || *rc.WarmupManagementPort > 65535 {
+			return Config{}, errors.New("warmup_management_port must be between 1 and 65535")
+		}
+		cfg.WarmupManagementPort = *rc.WarmupManagementPort
+	}
+	if rc.WarmupAPIKeyFile != nil {
+		cfg.WarmupAPIKeyFile = strings.TrimSpace(*rc.WarmupAPIKeyFile)
 	}
 	if rc.MaxSessionsPerAccount != nil {
 		cfg.Warnings = append(cfg.Warnings, "max_sessions_per_account 已移除，不再生效；会话均摊由 order 里的 sessions 决定")

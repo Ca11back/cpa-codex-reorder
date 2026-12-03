@@ -20,7 +20,7 @@ import (
 
 const (
 	pluginName    = "codex-reorder"
-	pluginVersion = "0.6.8"
+	pluginVersion = "0.6.11"
 	pluginAuthor  = "cpa-codex-reorder"
 	// pluginRepository must be non-empty: CPA rejects plugins without a repository URL.
 	pluginRepository = "https://github.com/Ca11back/cpa-codex-reorder"
@@ -67,7 +67,9 @@ const (
 	metaRequestID          = "request_id"
 	metaTraceID            = "trace_id"
 	// metaRequestPath is CPA's inbound request path ("/v1/images/generations").
-	metaRequestPath = "request_path"
+	metaRequestPath     = "request_path"
+	metaSource          = "source"
+	internalModelSource = "plugin_host_model_callback"
 )
 
 //go:embed web/dashboard.html
@@ -242,6 +244,11 @@ func pluginRegistration() registration {
 					Description: "开窗请求用的模型。要选账号支持、并且计入主额度的模型；发完后插件会检查周窗口是否真的开了，没开会记 not_opened。",
 				},
 				{
+					Name:        "warmup_api_key_file",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Description: "开窗专用 CPA 下游 Key 的文件路径。启用模型权限规则时，请给这把 Key 仅授权开窗模型。填写文件路径即可。",
+				},
+				{
 					Name:        "warmup_reasoning_effort",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "low",
@@ -357,6 +364,10 @@ func pickInput(req pluginapi.SchedulerPickRequest, manageKeys bool) (reorder.Pic
 		}
 	}
 	meta := req.Options.Metadata
+	var warmupToken string
+	if metaString(meta, metaSource) == internalModelSource {
+		warmupToken = http.Header(req.Options.Headers).Get(warmupJobHeader)
+	}
 	sessionID := metaString(meta, metaCanonicalSessionID)
 	if sessionID == "" {
 		sessionID = metaString(meta, metaExecutionSessionID)
@@ -370,6 +381,7 @@ func pickInput(req pluginapi.SchedulerPickRequest, manageKeys bool) (reorder.Pic
 		Pinned:      metaString(meta, metaPinnedAuthID) != "",
 		Model:       req.Model,
 		Image:       reorder.IsImagePath(metaString(meta, metaRequestPath)),
+		WarmupToken: warmupToken,
 		Candidates:  cands,
 		Lineage:     lineageFrom(meta, req.Options.Headers),
 	}, true
@@ -481,6 +493,10 @@ func managementRegistration() managementRegistrationResponse {
 			Method:      http.MethodPost,
 			Path:        warmupPath,
 			Description: "Open an account's weekly window now (one minimal request through CPA).",
+		}, {
+			Method:      http.MethodPost,
+			Path:        warmupBatchPath,
+			Description: "Check quota and open selected accounts' weekly windows in the background.",
 		}},
 		Resources: []resourceRoute{{
 			Path:        dashboardPath,
@@ -549,7 +565,19 @@ func handleManagement(raw []byte) ([]byte, error) {
 		}
 		status, resp := queueWarmup(req.Body)
 		return jsonResponse(status, resp)
+	case strings.HasSuffix(path, warmupBatchPath):
+		if !strings.EqualFold(req.Method, http.MethodPost) {
+			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "use POST"})
+		}
+		status, resp := queueWarmupBatch(req.Body, req.Headers)
+		return jsonResponse(status, resp)
 	case strings.HasSuffix(path, dashboardPath):
+		if req.Query.Get("instance") == "1" {
+			return okEnvelope(managementResponse{StatusCode: http.StatusNoContent, Headers: http.Header{
+				warmupLoopbackHeader: {warmupInstance},
+				"Cache-Control":      {"no-store"},
+			}})
+		}
 		return okEnvelope(managementResponse{
 			StatusCode: http.StatusOK,
 			Headers: http.Header{
@@ -613,6 +641,7 @@ type stateResponse struct {
 	Sessions     []reorder.SessionView `json:"sessions"`
 	Decisions    []reorder.Decision    `json:"decisions"`
 	Warmup       reorder.WarmupStatus  `json:"warmup"`
+	WarmupBatch  *warmupBatchView      `json:"warmup_batch,omitempty"`
 }
 
 type hostAuthList struct {
@@ -620,7 +649,7 @@ type hostAuthList struct {
 }
 
 // hostAccounts reads CPA's credential list. It returns the Codex entries, the set
-// of IDs CPA knows, and the usable ones as preview candidates. host.auth.list
+// of IDs CPA knows (nil if the list failed), and the usable preview candidates. host.auth.list
 // covers file-backed (OAuth) credentials; credentials it does not list, such as
 // config API keys, fall back to "recently offered by CPA" in the preview.
 func hostAccounts() (map[string]pluginapi.HostAuthFileEntry, map[string]bool, []reorder.Candidate, error) {
@@ -629,11 +658,11 @@ func hostAccounts() (map[string]pluginapi.HostAuthFileEntry, map[string]bool, []
 	var offered []reorder.Candidate
 	rawList, err := hostCall(pluginabi.MethodHostAuthList, map[string]any{})
 	if err != nil {
-		return entries, known, nil, err
+		return entries, nil, nil, err
 	}
 	var list hostAuthList
 	if err := json.Unmarshal(rawList, &list); err != nil {
-		return entries, known, nil, err
+		return entries, nil, nil, err
 	}
 	now := time.Now()
 	for _, entry := range list.Files {
@@ -666,6 +695,7 @@ func buildState(query url.Values) stateResponse {
 	// The dashboard shows the latest decisions only; sending all of them every
 	// refresh would multiply the response size.
 	if query.Get("view") == "dashboard" {
+		resp.WarmupBatch = batchSnapshot()
 		resp.HistorySize = len(snap.Decisions)
 		cursor, _ := strconv.ParseInt(query.Get("after"), 10, 64)
 		resp.HistoryReset = true
@@ -878,6 +908,7 @@ func stopWorkers() {
 	saverMu.Lock()
 	stop, done := saverStop, saverDone
 	saverStop, saverDone = nil, nil
+	discardQueuedWarmupBatch()
 	saverMu.Unlock()
 	if stop != nil {
 		close(stop)

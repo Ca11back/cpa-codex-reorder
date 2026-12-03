@@ -64,7 +64,7 @@ func TestWarmupOpensRefreshedWindowAfterDelay(t *testing.T) {
 		t.Fatalf("job: %+v", job)
 	}
 	// The plugin's request reaches the scheduler pinned to A: no binding, no assignment, not traffic.
-	res := e.Pick(PickInput{SessionID: "derived", Scope: job.CallerScope, SelectionID: "sel-w", Candidates: cands("A")})
+	res := e.Pick(PickInput{SessionID: "derived", Pinned: true, WarmupToken: job.JobToken, SelectionID: "sel-w", Candidates: cands("A")})
 	if res.Kind != KindWarmup || res.AuthID != "A" {
 		t.Fatalf("warmup pick: %+v", res)
 	}
@@ -95,7 +95,7 @@ func TestWarmupOnlyMatchesItsOwnRequest(t *testing.T) {
 	seedWeekly(e, "A", t0.Add(time.Minute), 40)
 	c.Advance(12 * time.Minute)
 	job := e.WarmupTick(allow("A"))
-	if job == nil || job.AuthID != "A" || job.CallerScope == "" {
+	if job == nil || job.AuthID != "A" || job.JobToken == "" {
 		t.Fatalf("want marked warmup for A, got %+v", job)
 	}
 
@@ -105,14 +105,17 @@ func TestWarmupOnlyMatchesItsOwnRequest(t *testing.T) {
 	if got := e.Pick(PickInput{SessionID: "image", Image: true, SelectionID: "sel-image", Candidates: cands("A")}); got.Kind != KindImage {
 		t.Fatalf("ordinary image during warmup: %+v", got)
 	}
-	if got := e.Pick(PickInput{SessionID: "other", Scope: job.CallerScope, Candidates: cands("B")}); got.Kind != KindNew {
-		t.Fatalf("warmup scope for a different account: %+v", got)
+	if got := e.Pick(PickInput{SessionID: "other", Pinned: true, WarmupToken: job.JobToken, Candidates: cands("B")}); got.Kind != KindNew {
+		t.Fatalf("warmup token for a different account: %+v", got)
 	}
-	if got := e.Pick(PickInput{SessionID: "derived", Scope: job.CallerScope, Candidates: cands("A")}); got.Kind != KindWarmup {
+	if got := e.Pick(PickInput{SessionID: "unpinned", WarmupToken: job.JobToken, Candidates: cands("A")}); got.Kind != KindNew {
+		t.Fatalf("request with a matching token was not pinned: %+v", got)
+	}
+	if got := e.Pick(PickInput{SessionID: "derived", Pinned: true, WarmupToken: job.JobToken, Candidates: cands("A")}); got.Kind != KindWarmup {
 		t.Fatalf("warmup during ordinary traffic: %+v", got)
 	}
 	e.FinishWarmup(job, 200, "")
-	if got := e.Pick(PickInput{SessionID: "later", Scope: job.CallerScope, Candidates: cands("A")}); got.Kind != KindNew {
+	if got := e.Pick(PickInput{SessionID: "later", Pinned: true, WarmupToken: job.JobToken, Candidates: cands("A")}); got.Kind != KindNew {
 		t.Fatalf("completed warmup marker was still accepted: %+v", got)
 	}
 }

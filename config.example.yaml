@@ -67,6 +67,11 @@ plugins:
       warmup_delay: "20m-90m"           # random wait after the window stops running; "0s" = none
       warmup_spacing: "0s"              # random gap between two openings, e.g. "5m-20m"
       warmup_max_per_account_per_day: 2 # automatic attempts per account and day
+      # Warmup checks use the same CPA instance's local HTTP port.
+      warmup_management_port: 8317
+      # With Key Model Access policies, register a dedicated CPA key and allow
+      # only warmup_model. Store the key in a private file readable by CPA.
+      # warmup_api_key_file: "/etc/cliproxyapi/codex-reorder-warmup.key"
 
 routing:
   # Keep CPA's own stickiness for the other providers. Codex selection is taken

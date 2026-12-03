@@ -46,6 +46,9 @@ func warmupLoop(stop chan struct{}) {
 		select {
 		case <-stop:
 			return
+		case <-warmupBatchWake:
+			runWarmupBatch(stop)
+			continue
 		case <-warmupWake:
 		case <-timer.C:
 		}
@@ -68,8 +71,22 @@ func runWarmup(stop chan struct{}) {
 		if job == nil {
 			return
 		}
-		status, errMsg := sendWarmup(job)
-		engine.FinishWarmup(job, status, errMsg)
+		cfg := engine.Config()
+		caller, err := authorizeWarmup(warmupLoopbackURL(cfg.WarmupManagementPort), cfg.WarmupAPIKeyFile, job.Model)
+		select {
+		case <-stop:
+			engine.ReadyWarmup(job, true)
+			return
+		default:
+		}
+		if engine.ReadyWarmup(job, false) {
+			if err != nil {
+				engine.FinishWarmup(job, 0, err.Error())
+			} else {
+				status, message := sendWarmup(job, caller)
+				engine.FinishWarmup(job, status, message)
+			}
+		}
 		if !job.Manual {
 			return
 		}
@@ -121,7 +138,10 @@ func warmupBody(job *reorder.WarmupJob) ([]byte, error) {
 
 // sendWarmup runs the request through CPA pinned to the account. It returns the
 // HTTP status and an error text (empty on success).
-func sendWarmup(job *reorder.WarmupJob) (int, string) {
+func sendWarmup(job *reorder.WarmupJob, caller warmupCaller) (int, string) {
+	if caller.scope != "" && caller.model != job.Model {
+		return 0, "开窗模型在权限校验后已变更，请重新发起开窗"
+	}
 	body, err := warmupBody(job)
 	if err != nil {
 		return 0, err.Error()
@@ -130,11 +150,15 @@ func sendWarmup(job *reorder.WarmupJob) (int, string) {
 		EntryProtocol: "openai-response",
 		Model:         job.Model,
 		Body:          body,
+		Headers:       http.Header{warmupJobHeader: {job.JobToken}},
 		AuthID:        job.AuthID,
 		Path:          "/v1/responses",
-		CallerScope:   job.CallerScope,
+		CallerScope:   caller.scope,
 	})
 	if err != nil {
+		if caller.scope == "" && strings.HasSuffix(err.Error(), "model execution failed with status 403") {
+			return http.StatusForbidden, "开窗请求返回 403。若已启用模型权限规则，请配置 warmup_api_key_file"
+		}
 		return 0, err.Error()
 	}
 	var resp pluginapi.HostModelExecutionResponse
@@ -168,6 +192,9 @@ func queueWarmup(raw []byte) (int, map[string]any) {
 	if err := engine.ForceWarmup(id); err != nil {
 		if errors.Is(err, reorder.ErrWindowRunning) {
 			return http.StatusConflict, map[string]any{"error": "周额度窗口已在计时，无需开窗"}
+		}
+		if errors.Is(err, reorder.ErrWarmupBusy) {
+			return http.StatusConflict, map[string]any{"error": batchSkipReason(err)}
 		}
 		return http.StatusInternalServerError, map[string]any{"error": err.Error()}
 	}

@@ -85,6 +85,12 @@
   button.sm { padding: 2px 8px; font-size: 12px; }
   button:disabled { opacity: .55; cursor: default; }
   #probeLog { margin: 0 0 10px; padding-left: 18px; font-size: 12.5px; }
+  #batchResults { margin: 0 0 10px; }
+  #batchDialog { width: min(460px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; padding: 16px; background: var(--panel); color: var(--text); }
+  #batchDialog::backdrop { background: rgb(0 0 0 / .40); }
+  #batchTargetList, #batchResultList { margin: 8px 0; padding-left: 20px; overflow-wrap: anywhere; }
+  #batchTargetList { list-style: none; padding-left: 0; }
+  #batchTargetList label { display: flex; align-items: baseline; gap: 6px; padding: 4px 0; }
   h3 { font-size: 13px; margin: 0 0 6px; }
   input[type=text] { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
   input.hm { width: 64px; }
@@ -177,9 +183,23 @@
     <div class="sec-head">
       <h2>账号分配顺序</h2>
       <button id="probeAll" type="button" title="经 CPA 的 api-call 逐个查询各账号的额度（走账号自己的代理），10 分钟内已有数据的账号跳过">刷新额度</button>
+      <button id="warmupAll" type="button" disabled>批量开窗</button>
       <span id="probeStatus" class="hint" style="margin:0"></span>
     </div>
     <ul id="probeLog" hidden></ul>
+    <p id="batchStatus" class="hint" role="status" hidden></p>
+    <details id="batchResults" hidden><summary>查看逐号结果</summary><ul id="batchResultList"></ul></details>
+    <dialog id="batchDialog" aria-labelledby="batchTitle" aria-describedby="batchHint">
+      <form id="batchForm" method="dialog">
+        <h2 id="batchTitle">批量开窗</h2>
+        <p id="batchHint" class="hint"></p>
+        <ul id="batchTargetList"></ul>
+        <div class="actions">
+          <button value="cancel" autofocus>取消</button>
+          <button id="batchConfirm" value="open" class="primary">确认开窗</button>
+        </div>
+      </form>
+    </dialog>
     <div class="account-list"><div id="accounts" class="empty">输入管理密钥后加载。</div></div>
   </section>
   <section>
@@ -242,7 +262,6 @@
   }
 
   function accountStatus(a, now) {
-    if (!a.in_host && a.order === 0) return `<span class="badge b-muted">已不在 CPA</span>`;
     if (a.disabled || String(a.status).toLowerCase() === "disabled") return `<span class="badge b-bad">已禁用</span>`;
     const exhausted = exhaustedWindows(a, now);
     const quota = a.exhausted ? `<span class="badge b-bad">${exhausted || "额度"}耗尽</span>` : "";
@@ -363,12 +382,20 @@
       : `${btn}${when}`;
   }
 
+  function currentAccounts(data) {
+    return (data?.accounts || []).filter(a => a.in_host || a.order > 0);
+  }
+
   function renderAccounts(data, now) {
+    if (data.host_error) {
+      if (!$("accounts").querySelector(".account-table")) $("accounts").textContent = "暂时无法读取 CPA 账号列表。";
+      return;
+    }
     const order = data.config.order || [];
     const coef = data.config.urgency_minutes_per_percent || 0;
     const byAccount = {};
     for (const s of data.sessions || []) (byAccount[s.auth_id] = byAccount[s.auth_id] || []).push(s);
-    const rows = (data.accounts || []).map((a) => {
+    const rows = currentAccounts(data).map((a) => {
       const order = a.order > 0 ? `<span class="order ${a.order === 1 ? "next" : ""}">${a.order}</span>` : `<span class="muted">—</span>`;
       const sessions = byAccount[a.id] || [];
       const open = expanded.has(a.id);
@@ -564,18 +591,21 @@
     ].map((t) => `<span class="chip">${t}</span>`).join("");
     $("orderHint").innerHTML = "新会话排序：" + (order.length ? order.map((f, i) => `${RANK_MARK[i] || i + 1} ${esc(FIELD[f] || f)}`).join(" → ") : "（未配置，按最久未分配轮流）") +
       "。靠前的先比，打平才比下一条；已知额度用尽的账号固定排最后。已有会话在粘性有效期内固定在原账号，不参与排序。";
-    const accounts = data.accounts || [];
-    const available = accounts.filter(a => a.order > 0 && !a.exhausted).length;
-    const attention = accounts.filter(a => (a.in_host || a.order > 0) && !a.disabled && (a.exhausted || a.unavailable || new Date(a.next_retry_after) > now)).length;
-    const next = accounts.find(a => a.order === 1);
-    const recent = history.find(d => d.kind === "rebind");
-    $("overview").innerHTML = `<div><small>可用账号</small><strong class="number">${available}</strong></div>
-      <div><small>耗尽或不可用</small><strong class="number">${attention}</strong></div>
-      <div><small>预计下个新会话</small><strong>${next ? esc(nameOf(next.id)) : "无候选"}</strong></div>
-      <div><small>最近改绑</small>${recent ? `<button class="link-btn" data-session="${esc(recent.session)}">${esc(fmtTime(recent.at))} · ${esc(nameOf(recent.auth_id))}</button>` : "<strong>近期记录中无改绑</strong>"}</div>`;
-    $("nextReason").textContent = data.next_reason || "";
+    if (!data.host_error) {
+      const accounts = currentAccounts(data);
+      const available = accounts.filter(a => a.order > 0 && !a.exhausted).length;
+      const attention = accounts.filter(a => !a.disabled && (a.exhausted || a.unavailable || new Date(a.next_retry_after) > now)).length;
+      const next = accounts.find(a => a.order === 1);
+      const recent = history.find(d => d.kind === "rebind");
+      $("overview").innerHTML = `<div><small>可用账号</small><strong class="number">${available}</strong></div>
+        <div><small>耗尽或不可用</small><strong class="number">${attention}</strong></div>
+        <div><small>预计下个新会话</small><strong>${next ? esc(nameOf(next.id)) : "无候选"}</strong></div>
+        <div><small>最近改绑</small>${recent ? `<button class="link-btn" data-session="${esc(recent.session)}">${esc(fmtTime(recent.at))} · ${esc(nameOf(recent.auth_id))}</button>` : "<strong>近期记录中无改绑</strong>"}</div>`;
+      $("nextReason").textContent = data.next_reason || "";
+    }
     $("warnings").innerHTML = (c.warnings || []).map((w) => `<p class="warn-line">⚠ 配置提醒：${esc(w)}</p>`).join("");
     $("hostError").textContent = data.host_error ? "读取 CPA 账号列表失败：" + data.host_error : "";
+    renderBatch(data.warmup_batch);
     renderAccounts(data, now);
     renderSessions(data, now);
     if (action) focusArea.querySelector(`[data-${action}="${CSS.escape(focused.dataset[action])}"]`)?.focus({preventScroll:true});
@@ -671,7 +701,7 @@
       }
       return `<option value="${f}">${esc(r.label + extra)}</option>`;
     }).join("");
-    const accounts = ((last && last.accounts) || []).filter((a) => a.in_host || a.order > 0);
+    const accounts = currentAccounts(last);
     const planRows = accounts.map((a) => `<tr><td>${accountName(a)}</td><td><input type="number" min="0.1" step="any" data-plan="${esc(a.id)}" value="${esc(d.plans[a.id] || 1)}"></td></tr>`).join("");
     $("editor").innerHTML = `<div class="editor">
       <div>
@@ -1233,6 +1263,71 @@
   $("probeAll").addEventListener("click", () => runProbe(""));
 
   const warmupURL = prefix + "/v0/management/codex-reorder/warmup";
+  const batchURL = prefix + "/v0/management/codex-reorder/warmup-batch";
+  const BATCH_STATUS = {queued: "排队中", checking: "复查额度", opening: "开窗中", opened: "已开窗", skipped: "已跳过", failed: "失败"};
+  let batchSubmitting = false;
+  let batchError = "";
+
+  function renderBatch(batch) {
+    $("warmupAll").disabled = !last || !!last.host_error || batchSubmitting || !!batch?.running;
+    const status = $("batchStatus");
+    const results = $("batchResults");
+    const items = batch?.items || [];
+    status.hidden = !items.length && !batchError;
+    results.hidden = !items.length;
+    const count = {opened: 0, skipped: 0, failed: 0};
+    for (const item of items) if (Object.hasOwn(count, item.status)) count[item.status]++;
+    const total = count.opened + count.skipped + count.failed;
+    const message = [batchError, items.length ?
+      `批量开窗${batch.running ? `进行中 ${total}/${items.length}` : "完成"} · 已开窗 ${count.opened} · 跳过 ${count.skipped} · 失败 ${count.failed}` : ""].filter(Boolean).join(" · ");
+    if (status.textContent !== message) status.textContent = message;
+    const list = items.map(item => `<li>${esc(nameOf(item.auth_id))} · ${esc(BATCH_STATUS[item.status] || item.status)}${item.detail ? " · " + esc(item.detail) : ""}</li>`).join("");
+    if ($("batchResultList").innerHTML !== list) $("batchResultList").innerHTML = list;
+  }
+
+  function updateBatchCount() {
+    const count = $("batchTargetList").querySelectorAll("input:checked").length;
+    $("batchConfirm").disabled = count === 0;
+    $("batchConfirm").textContent = count ? `为 ${count} 个账号开窗` : "确认开窗";
+  }
+
+  $("warmupAll").addEventListener("click", () => {
+    const now = new Date(last.now);
+    const targets = (last.accounts || []).filter(a => a.in_host && a.auth_index && !a.disabled && !a.unavailable &&
+      !a.exhausted && !a.warmup_forced && String(a.status).toLowerCase() !== "disabled" &&
+      !(new Date(a.next_retry_after) > now) && ["refreshed", "idle"].includes(a.weekly_state));
+    $("batchHint").textContent = targets.length ?
+      "执行前会逐个复查额度。确认未开窗后会发送一个请求，消耗少量额度，周重置时间也会集中在相近时段。" :
+      "当前没有可用的未开窗账号。对于无数据的账号，可以先刷新额度。";
+    $("batchTargetList").innerHTML = targets.map(a => `<li><label><input type="checkbox" value="${esc(a.id)}" checked>${esc(nameOf(a.id))}</label></li>`).join("");
+    updateBatchCount();
+    $("batchDialog").showModal();
+  });
+
+  $("batchTargetList").addEventListener("change", updateBatchCount);
+  $("batchForm").addEventListener("submit", async (e) => {
+    if (e.submitter?.value !== "open") return;
+    e.preventDefault();
+    const ids = Array.from($("batchTargetList").querySelectorAll("input:checked"), input => input.value);
+    if (batchSubmitting || !ids.length) return;
+    $("batchDialog").close();
+    batchError = "";
+    batchSubmitting = true;
+    $("batchResults").open = true;
+    renderBatch(last?.warmup_batch);
+    try {
+      const resp = await fetch(batchURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ auth_ids: ids }) });
+      const out = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(out.error || "HTTP " + resp.status);
+    } catch (e) {
+      batchError = "批量开窗提交失败：" + (e.message || String(e));
+    } finally {
+      await load(true);
+      batchSubmitting = false;
+      renderBatch(last?.warmup_batch);
+    }
+  });
+
   async function openNow(id) {
     const name = nameOf(id);
     if (!confirm(`向 ${name} 发一个极简请求，让它的周额度开始计时？\n会消耗极少额度；结果会显示在“周额度”一列。`)) return;

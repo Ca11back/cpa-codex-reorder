@@ -62,6 +62,8 @@ type PickInput struct {
 	// Pinned reports an explicit credential constraint applied by CPA.
 	Pinned bool
 	Model  string
+	// WarmupToken is set only for an internal model callback.
+	WarmupToken string
 	// Image marks an image generation request (CPA metadata request_path).
 	Image      bool
 	Candidates []Candidate
@@ -147,6 +149,8 @@ type account struct {
 	LastUsageAt       time.Time `json:"last_usage_at,omitempty"`
 	LastFailureStatus int       `json:"last_failure_status,omitempty"`
 	LastFailureAt     time.Time `json:"last_failure_at,omitempty"`
+	// Track sticky picks as well as new assignments while a batch probe is running.
+	lastChatPickAt time.Time
 	// WeeklyEndLogged is the reset time of the last weekly window reported by EventWindowEnd.
 	WeeklyEndLogged time.Time `json:"weekly_end_logged,omitempty"`
 	// WeeklyIdleAt is when a quota query last reported no running weekly window.
@@ -297,6 +301,9 @@ func (e *Engine) Pick(in PickInput) PickResult {
 	now := e.now()
 	e.housekeepingLocked(now, false)
 	res := e.pickLocked(in, now)
+	if res.Handled && res.Kind != KindWarmup && !in.Image {
+		e.accounts[res.AuthID].lastChatPickAt = now
+	}
 	e.countPickLocked(res, now)
 	return res
 }
@@ -321,7 +328,7 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 	if len(ids) == 0 {
 		return PickResult{}
 	}
-	if len(ids) == 1 && e.isWarmupPickLocked(ids[0], in.Scope) {
+	if len(ids) == 1 && in.Pinned && e.isWarmupPickLocked(ids[0], in.WarmupToken) {
 		id := ids[0]
 		// The plugin's own window-opening request: route it, but create no
 		// binding and count no assignment.

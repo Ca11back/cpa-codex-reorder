@@ -298,6 +298,10 @@ func main() {
 	// and the plugin records the result.
 	probeOK, probeDetail := runProbeCheck(cpaURL, runAbs, mock)
 	check(probeOK, "quota query through CPA's api-call fills the account's quota (%s)", probeDetail)
+	if probeOK {
+		batchOK, batchDetail := runWarmupBatchCheck(cpaURL, mock)
+		check(batchOK, "batch opening skips a window found open during execution (%s)", batchDetail)
+	}
 
 	// 13. Automatic weekly window opening: k-c's weekly window ends, the plugin
 	// opens it again with one minimal request through CPA, without a binding.
@@ -677,6 +681,7 @@ plugins:
       state_path: %q
       # Quota queries go to the mock instead of chatgpt.com.
       quota_probe_url: %q
+      warmup_management_port: %d
 api-keys:
   codex:
     - name: "mock"
@@ -689,7 +694,7 @@ api-keys:
         - api-key: "k-c"
           prefix: "pc"
 `, port, mgmtKey, clientKey, filepath.Join(runDir, "auths"), filepath.Join(runDir, "plugins"),
-		smokeComment, filepath.Join(runDir, "codex-reorder-state.json"), mockURL+mockUsagePath, mockURL, model)
+		smokeComment, filepath.Join(runDir, "codex-reorder-state.json"), mockURL+mockUsagePath, port, mockURL, model)
 	return os.WriteFile(filepath.Join(runDir, "config.yaml"), []byte(cfg), 0o600)
 }
 
@@ -762,6 +767,7 @@ type window struct {
 type stateDoc struct {
 	Accounts []struct {
 		ID          string  `json:"id"`
+		Email       string  `json:"email"`
 		Order       int     `json:"order"`
 		WeeklyState string  `json:"weekly_state"`
 		Weekly      *window `json:"weekly"`
@@ -906,6 +912,56 @@ func runProbeCheck(cpaURL, runAbs string, mock *mockUpstream) (bool, string) {
 		}
 	}
 	return false, "probe account missing from state"
+}
+
+func runWarmupBatchCheck(cpaURL string, mock *mockUpstream) (bool, string) {
+	const statePath = "/v0/management/codex-reorder/state?view=dashboard"
+	var id string
+	for _, account := range state(cpaURL).Accounts {
+		if account.Email == "probe@example.com" {
+			id = account.ID
+		}
+	}
+	if id == "" {
+		return false, "probe account missing"
+	}
+	// Seed a previously observed idle state while the mock upstream still
+	// reports a running window. The worker has to discover that on its own.
+	idle := `{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800}}}`
+	record, _ := json.Marshal(map[string]any{"auth_id": id, "status_code": 200, "body": idle})
+	status, raw := do(http.MethodPost, cpaURL+"/v0/management/codex-reorder/probe", mgmtKey, string(record))
+	if status != http.StatusOK || !strings.Contains(raw, `"weekly_state":"idle"`) {
+		return false, "could not seed idle state: " + raw
+	}
+	mock.mu.Lock()
+	queriesBefore, requestsBefore := len(mock.usage), len(mock.warmups)
+	mock.mu.Unlock()
+	start, _ := json.Marshal(map[string]any{"auth_ids": []string{id, id}})
+	status, raw = do(http.MethodPost, cpaURL+"/v0/management/codex-reorder/warmup-batch", mgmtKey, string(start))
+	if status != http.StatusAccepted || !strings.Contains(raw, `"queued":1`) {
+		return false, fmt.Sprintf("queue HTTP %d: %s", status, raw)
+	}
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		_, raw = do(http.MethodGet, cpaURL+statePath, mgmtKey, "")
+		var doc struct {
+			Batch *struct {
+				Running bool `json:"running"`
+				Items   []struct {
+					Status string `json:"status"`
+					Detail string `json:"detail"`
+				} `json:"items"`
+			} `json:"warmup_batch"`
+		}
+		if json.Unmarshal([]byte(raw), &doc) != nil || doc.Batch == nil || doc.Batch.Running {
+			continue
+		}
+		mock.mu.Lock()
+		checks, sends := len(mock.usage)-queriesBefore, len(mock.warmups)-requestsBefore
+		mock.mu.Unlock()
+		return len(doc.Batch.Items) == 1 && doc.Batch.Items[0].Status == "skipped" && checks == 1 && sends == 0,
+			fmt.Sprintf("items %+v, quota checks %d, model requests %d", doc.Batch.Items, checks, sends)
+	}
+	return false, "timed out awaiting batch result"
 }
 
 // runWarmupCheck lets k-c's weekly window end and waits for the plugin to open it again.

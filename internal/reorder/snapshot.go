@@ -2,6 +2,7 @@ package reorder
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -110,12 +111,10 @@ type SessionView struct {
 // not cover it (config API-key credentials) or could not be read.
 const recentCandidateWindow = 10 * time.Minute
 
-// Snapshot returns the dashboard state. The "next new session" preview ranks
-// offered (accounts CPA would currently offer) plus every account CPA offered as a
-// candidate in the last 10 minutes that is not listed in hostKnown. Pass the IDs
-// of all credentials CPA reported as hostKnown so disabled or cooling ones stay
-// out of the preview. Snapshot only reads: viewing the dashboard never creates
-// accounts or marks the state dirty.
+// Snapshot returns the dashboard state and ranks the current CPA candidates.
+// Pass all IDs reported by CPA as hostKnown, including disabled or cooling
+// credentials, or nil when the credential list is unavailable. Snapshot only
+// reads: viewing the dashboard never creates accounts or marks the state dirty.
 func (e *Engine) Snapshot(offered []Candidate, hostKnown map[string]bool) Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -241,9 +240,8 @@ func copyWindow(w *Window) *Window {
 	return &c
 }
 
-// previewIDsLocked lists the accounts of the "next new session" preview: those
-// offered now, plus accounts CPA offered as candidates within the last 10 minutes
-// that hostKnown does not cover.
+// previewIDsLocked fills gaps in CPA's credential list with recently offered
+// candidates. A successful list is authoritative for file-backed credentials.
 func (e *Engine) previewIDsLocked(offered []Candidate, hostKnown map[string]bool, now time.Time) []string {
 	var ids []string
 	seen := map[string]bool{}
@@ -256,6 +254,9 @@ func (e *Engine) previewIDsLocked(offered []Candidate, hostKnown map[string]bool
 	}
 	recent := []string{}
 	for id, acc := range e.accounts {
+		if hostKnown != nil && strings.HasSuffix(strings.ToLower(id), ".json") {
+			continue
+		}
 		if !seen[id] && !hostKnown[id] && now.Sub(acc.LastCandidateAt) <= recentCandidateWindow {
 			recent = append(recent, id)
 		}

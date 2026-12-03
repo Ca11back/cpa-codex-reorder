@@ -33,18 +33,23 @@ const (
 // ErrWindowRunning: a manual opening was asked for an account whose weekly window is running.
 var ErrWindowRunning = errors.New("weekly window is already running")
 
+var ErrWarmupBusy = errors.New("window opening is queued, running or awaiting verification")
+var ErrWarmupExhausted = errors.New("account quota is exhausted")
+var ErrWarmupUnconfirmed = errors.New("the latest quota check did not confirm an idle weekly window")
+
 // WarmupJob is one window-opening request the plugin has to send.
 type WarmupJob struct {
 	AuthID string
-	// CallerScope is the per-job marker CPA carries back in scheduler metadata.
-	CallerScope     string
+	// JobToken correlates this attempt with CPA's scheduler callback.
+	JobToken        string
 	Model           string
 	ReasoningEffort string
 	Prompt          string
 	Manual          bool
 	PlanAt          time.Time
 	// Period is the start of the unopened period the request is for.
-	Period time.Time
+	Period    time.Time
+	claimedAt time.Time
 }
 
 // WarmupEvent is the log form of an attempt.
@@ -261,16 +266,96 @@ func (e *Engine) WarmupTick(allowed map[string]bool) *WarmupJob {
 		}
 		acc = due
 	}
+	return e.startWarmupLocked(acc, manual, now)
+}
+
+func (e *Engine) startWarmupLocked(acc *account, manual bool, now time.Time) *WarmupJob {
+	w := e.cfg.Warmup
 	prompt := WarmupPrompt(warmupPromptMin + int(e.randN(warmupPromptMax-warmupPromptMin+1)))
-	scope := "codex-reorder-warmup:" + cryptorand.Text()
-	job := &WarmupJob{AuthID: acc.ID, CallerScope: scope, Model: w.Model, ReasoningEffort: w.ReasoningEffort, Prompt: prompt, Manual: manual, PlanAt: acc.WarmupPlanAt, Period: acc.WarmupFor}
+	job := &WarmupJob{AuthID: acc.ID, JobToken: cryptorand.Text(), Model: w.Model, ReasoningEffort: w.ReasoningEffort, Prompt: prompt, Manual: manual, PlanAt: acc.WarmupPlanAt, Period: acc.WarmupFor, claimedAt: now}
 	acc.WarmupForced = false
 	e.dirty = true
 	if e.pendingWarmup == nil {
 		e.pendingWarmup = make(map[string]string)
 	}
-	e.pendingWarmup[acc.ID] = scope
+	e.pendingWarmup[acc.ID] = job.JobToken
 	return job
+}
+
+// ReadyWarmup discards a claimed job if the window opened during preparation.
+func (e *Engine) ReadyWarmup(job *WarmupJob, stopped bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isWarmupPickLocked(job.AuthID, job.JobToken) {
+		return false
+	}
+	now := e.now()
+	acc := e.accounts[job.AuthID]
+	if !stopped && acc != nil && !acc.lastChatPickAt.After(job.claimedAt) {
+		if _, unopened := e.unopenedSince(acc, now); unopened && !acc.exhausted(now) {
+			return true
+		}
+	}
+	delete(e.pendingWarmup, job.AuthID)
+	return false
+}
+
+// CheckBatchWarmup filters against the current engine state, including quota
+// updates and assignments from live traffic.
+func (e *Engine) CheckBatchWarmup(authID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.checkBatchWarmupLocked(e.accounts[authID], e.now())
+}
+
+func (e *Engine) checkBatchWarmupLocked(acc *account, now time.Time) error {
+	if acc == nil {
+		return ErrWarmupUnconfirmed
+	}
+	entry := rankEntry(e.cfg, acc, nil, now)
+	if entry.Opened {
+		return ErrWindowRunning
+	}
+	if entry.Exhausted {
+		return ErrWarmupExhausted
+	}
+	if acc.WarmupForced || e.pendingWarmup[acc.ID] != "" ||
+		(acc.WarmupLastResult == WarmupSent && now.Sub(acc.WarmupLastAt) < warmupVerifyAfter) {
+		return ErrWarmupBusy
+	}
+	if entry.WeeklyState == WeeklyUnknown {
+		return ErrWarmupUnconfirmed
+	}
+	return nil
+}
+
+// StartVerifiedWarmup claims a manual job only if the fresh idle observation
+// still holds after concurrent routing and quota updates.
+func (e *Engine) StartVerifiedWarmup(authID string, observedAt time.Time) (*WarmupJob, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	acc := e.accounts[authID]
+	if err := e.checkBatchWarmupLocked(acc, now); err != nil {
+		return nil, err
+	}
+	if acc.lastChatPickAt.After(observedAt) {
+		return nil, ErrWindowRunning
+	}
+	if observedAt.IsZero() || !acc.WeeklyIdleAt.Equal(observedAt) {
+		return nil, ErrWarmupUnconfirmed
+	}
+	if acc.WarmupFor.IsZero() {
+		acc.WarmupFor = observedAt
+	}
+	return e.startWarmupLocked(acc, true, now), nil
+}
+
+func (e *Engine) WeeklyWindowOpen(authID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	acc := e.accounts[authID]
+	return acc != nil && acc.Weekly.Active(e.now())
 }
 
 // FinishWarmup records the outcome of a sent request. errMsg is empty when CPA
@@ -327,6 +412,9 @@ func (e *Engine) ForceWarmup(authID string) error {
 	if _, unopened := e.unopenedSince(acc, now); !unopened {
 		return ErrWindowRunning
 	}
+	if acc.WarmupForced || e.pendingWarmup[authID] != "" {
+		return ErrWarmupBusy
+	}
 	acc.WarmupForced = true
 	e.dirty = true
 	return nil
@@ -349,9 +437,9 @@ func (e *Engine) WarmupWanted() bool {
 	return false
 }
 
-// isWarmupPickLocked matches the private scope of the request in flight for id.
-func (e *Engine) isWarmupPickLocked(id, scope string) bool {
-	return scope != "" && e.pendingWarmup[id] == scope
+// isWarmupPickLocked matches the private token of the request in flight for id.
+func (e *Engine) isWarmupPickLocked(id, token string) bool {
+	return token != "" && e.pendingWarmup[id] == token
 }
 
 func itoa(n int) string {

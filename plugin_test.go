@@ -231,7 +231,7 @@ func TestManagementRegistrationMatchesHostSchema(t *testing.T) {
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Routes) != 5 || resp.Routes[4].Path != warmupPath || resp.Routes[0].Path != statePath || resp.Routes[0].Method != http.MethodGet ||
+	if len(resp.Routes) != 6 || resp.Routes[4].Path != warmupPath || resp.Routes[5].Path != warmupBatchPath || resp.Routes[5].Method != http.MethodPost || resp.Routes[0].Path != statePath || resp.Routes[0].Method != http.MethodGet ||
 		resp.Routes[1].Path != previewPath || resp.Routes[1].Method != http.MethodPost ||
 		resp.Routes[2].Path != probeTargetsPath || resp.Routes[2].Method != http.MethodGet ||
 		resp.Routes[3].Path != probePath || resp.Routes[3].Method != http.MethodPost {
@@ -724,7 +724,7 @@ func TestManualWarmupSendsPinnedRequest(t *testing.T) {
 	_ = json.Unmarshal(req.Body, &body)
 	reasoning, _ := body["reasoning"].(map[string]any)
 	if req.AuthID != "a.json" || req.EntryProtocol != "openai-response" || req.Path != "/v1/responses" || req.Stream ||
-		!strings.HasPrefix(req.CallerScope, "codex-reorder-warmup:") || body["model"] != "gpt-6-luna" ||
+		req.CallerScope != "" || req.Headers.Get(warmupJobHeader) == "" || body["model"] != "gpt-6-luna" ||
 		body["input"] == "" || body["stream"] != false || reasoning["effort"] != "low" {
 		t.Fatalf("request: %+v body %s", req, req.Body)
 	}
