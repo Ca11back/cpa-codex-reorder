@@ -110,9 +110,9 @@ func TestParseConfigStringForms(t *testing.T) {
 
 func TestParseConfigWarnings(t *testing.T) {
 	cases := map[string]int{
-		"order: [urgency, sessions]":     0, // any order is allowed; later rules simply rarely apply
+		"order: [urgency, sessions]":     1, // any order is allowed; later rules simply rarely apply
 		"order: [unopened_first, reset]": 1, // no sessions field
-		"order: [reset, priority]":       1,
+		"order: [reset, priority]":       2,
 		"max_sessions_per_account: 2":    1, // removed key
 		"order: []":                      1,
 	}

@@ -384,7 +384,10 @@ func parsePlanMultipliers(node *yaml.Node) (map[string]float64, error) {
 func orderWarnings(order []string) []string {
 	var warnings []string
 	hasSessions := false
-	for _, f := range order {
+	for i, f := range order {
+		if (f == FieldUrgency || f == FieldReset || f == FieldRemaining) && i < len(order)-1 {
+			warnings = append(warnings, fmt.Sprintf("%s 是连续值，排在其后的 %s 通常只在平局时生效", f, strings.Join(order[i+1:], "、")))
+		}
 		if f == FieldSessions {
 			hasSessions = true
 		}

@@ -22,6 +22,7 @@ import (
 const ProviderCodex = "codex"
 
 const (
+	pendingTTL       = 3 * time.Minute
 	weekLength       = 7 * 24 * time.Hour
 	maxDecisions     = 300
 	shortKeyLength   = 10
@@ -92,9 +93,10 @@ func (l Lineage) subagentSignal() bool {
 
 // PickResult is the policy decision.
 type PickResult struct {
-	AuthID  string
-	Handled bool
-	Kind    string
+	Rejected bool
+	AuthID   string
+	Handled  bool
+	Kind     string
 }
 
 // UsageInput is a completed (or failed) upstream attempt reported by CPA.
@@ -138,6 +140,7 @@ type session struct {
 }
 
 type account struct {
+	Uncertain         bool      `json:"uncertain,omitempty"`
 	ID                string    `json:"id"`
 	Priority          int       `json:"priority"`
 	Weekly            *Window   `json:"weekly,omitempty"`
@@ -163,13 +166,18 @@ type account struct {
 	ShortStatus string `json:"short_status,omitempty"`
 	// Automatic weekly window opening (see warmup.go). WarmupFor marks the start
 	// of the current unopened period; WarmupDoneFor the period already handled.
-	WarmupFor        time.Time `json:"warmup_for,omitempty"`
-	WarmupPlanAt     time.Time `json:"warmup_plan_at,omitempty"`
-	WarmupDoneFor    time.Time `json:"warmup_done_for,omitempty"`
-	WarmupForced     bool      `json:"warmup_forced,omitempty"`
-	WarmupLastAt     time.Time `json:"warmup_last_at,omitempty"`
-	WarmupLastResult string    `json:"warmup_last_result,omitempty"`
-	WarmupLastError  string    `json:"warmup_last_error,omitempty"`
+	WarmupFor     time.Time        `json:"warmup_for,omitempty"`
+	WarmupPlanAt  time.Time        `json:"warmup_plan_at,omitempty"`
+	WarmupDoneFor time.Time        `json:"warmup_done_for,omitempty"`
+	Draining      bool             `json:"draining,omitempty"`
+	ShortIdleAt   time.Time        `json:"short_idle_at,omitempty"`
+	History       []WindowEndEvent `json:"window_history,omitempty"`
+	// A generation covers simultaneous requests pending the first quota sample.
+	pendingGeneration uint64
+	pendingCount      int
+	WarmupLastAt      time.Time `json:"warmup_last_at,omitempty"`
+	WarmupLastResult  string    `json:"warmup_last_result,omitempty"`
+	WarmupLastError   string    `json:"warmup_last_error,omitempty"`
 	// WarmupDay (in the warmup time zone) and WarmupDayCount count the
 	// automatic attempts of that day.
 	WarmupDay      string `json:"warmup_day,omitempty"`
@@ -183,9 +191,6 @@ type account struct {
 	HasCredits *bool `json:"has_credits,omitempty"`
 }
 
-// exhausted reports a known, still-running window that is fully used. Such an
-// account would only answer with 429, so it never receives new sessions while
-// another account is available.
 // lastActivity is the latest time the account was offered, assigned, used or observed.
 func (a *account) lastActivity() time.Time {
 	t := a.LastCandidateAt
@@ -202,7 +207,7 @@ func (a *account) lastActivity() time.Time {
 
 // clearWarmupPlan ends the current unopened period (a weekly window is running).
 func (a *account) clearWarmupPlan() {
-	a.WarmupFor, a.WarmupPlanAt, a.WarmupDoneFor, a.WarmupForced = time.Time{}, time.Time{}, time.Time{}, false
+	a.WarmupFor, a.WarmupPlanAt, a.WarmupDoneFor = time.Time{}, time.Time{}, time.Time{}
 }
 
 func (a *account) exhausted(now time.Time) bool {
@@ -210,6 +215,7 @@ func (a *account) exhausted(now time.Time) bool {
 }
 
 type selectionRef struct {
+	generation uint64
 	sessionKey string
 	authID     string
 	at         time.Time
@@ -231,10 +237,12 @@ type Engine struct {
 	selections map[string]selectionRef
 	decisions  []Decision
 	// sink receives analysis events; stats holds the counters of the current interval.
-	sink   EventSink
-	stats  *statCounters
-	dirty  bool
-	loaded bool
+	sink    EventSink
+	stats   *statCounters
+	metrics []Activity
+	access  AccessStatus
+	dirty   bool
+	loaded  bool
 	// lastHousekeeping is when the last full sweep ran (see housekeepingLocked).
 	lastHousekeeping time.Time
 	// claim is when this instance last took ownership of the state file (Claim).
@@ -275,6 +283,9 @@ func (e *Engine) Config() Config {
 func (e *Engine) SetConfig(cfg Config) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if cfg.WarmupAPIKeyFile != e.cfg.WarmupAPIKeyFile || cfg.WarmupManagementPort != e.cfg.WarmupManagementPort || cfg.Warmup.Model != e.cfg.Warmup.Model || cfg.Warmup.Enabled != e.cfg.Warmup.Enabled {
+		e.access = AccessStatus{}
+	}
 	e.cfg = cfg
 }
 
@@ -301,8 +312,25 @@ func (e *Engine) Pick(in PickInput) PickResult {
 	now := e.now()
 	e.housekeepingLocked(now, false)
 	res := e.pickLocked(in, now)
-	if res.Handled && res.Kind != KindWarmup && !in.Image {
-		e.accounts[res.AuthID].lastChatPickAt = now
+	if res.AuthID != "" && res.Kind != KindWarmup && !in.Image {
+		a := e.accounts[res.AuthID]
+		a.lastChatPickAt = now
+		if !a.Weekly.Active(now) {
+			if !a.pending(now) {
+				// Never reuse idle data from before an unobserved attempt.
+				if !a.ProvisionalOpenAt.IsZero() {
+					a.Uncertain = true
+				}
+				a.pendingGeneration++
+				a.pendingCount = 0
+				a.ProvisionalOpenAt = now
+			}
+			a.pendingCount++
+			if ref, ok := e.selections[in.SelectionID]; ok {
+				ref.generation = a.pendingGeneration
+				e.selections[in.SelectionID] = ref
+			}
+		}
 	}
 	e.countPickLocked(res, now)
 	return res
@@ -329,6 +357,9 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 		return PickResult{}
 	}
 	if len(ids) == 1 && in.Pinned && e.isWarmupPickLocked(ids[0], in.WarmupToken) {
+		if e.accounts[ids[0]].Draining {
+			return PickResult{Rejected: true, Kind: "drained"}
+		}
 		id := ids[0]
 		// The plugin's own window-opening request: route it, but create no
 		// binding and count no assignment.
@@ -339,16 +370,27 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 		}
 		return PickResult{AuthID: id, Handled: true, Kind: KindWarmup}
 	}
+	// A drain never breaks a usable binding. It excludes every new target,
+	// including images and retries. Never delegate an empty pool back to CPA.
+	key := SessionKey(in.Scope, in.SessionID)
+	if s := e.sessions[key]; !in.Image && s != nil && e.sessionActive(s, now) && offered[s.AuthID] && !e.accounts[s.AuthID].exhausted(now) {
+		s.LastSeenAt = now
+		s.Requests++
+		if in.Model != "" {
+			s.LastModel = in.Model
+		}
+		e.dirty = true
+		e.rememberSelectionLocked(in.SelectionID, key, s.AuthID, now)
+		return PickResult{AuthID: s.AuthID, Handled: true, Kind: KindSticky}
+	}
+	ids = withoutDrained(ids, e.accounts)
+	if len(ids) == 0 {
+		return PickResult{Rejected: true, Kind: "drained"}
+	}
 	if in.Image {
 		return e.imagePickLocked(in, ids, now)
 	}
-	usable := func(id string) bool {
-		acc := e.accounts[id]
-		return offered[id] && acc != nil && !acc.exhausted(now)
-	}
 	loads := e.loadsLocked(now)
-	key := SessionKey(in.Scope, in.SessionID)
-
 	if key == "" {
 		ranking, by := e.rankLocked(ids, loads, now)
 		choice := ranking[0].AuthID
@@ -382,11 +424,6 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 		s.LastModel = in.Model
 	}
 	e.dirty = true
-
-	if usable(s.AuthID) {
-		e.rememberSelectionLocked(in.SelectionID, key, s.AuthID, now)
-		return PickResult{AuthID: s.AuthID, Handled: true, Kind: KindSticky}
-	}
 
 	// Choose a target without counting this session's own load.
 	if loads[s.AuthID] > 0 {
@@ -476,7 +513,7 @@ func (e *Engine) HandleUsage(u UsageInput) {
 	if at.After(acc.LastUsageAt) {
 		acc.LastUsageAt = at
 	}
-	if u.Failed {
+	if u.Failed && !at.Before(acc.LastFailureAt) {
 		acc.LastFailureStatus = u.StatusCode
 		acc.LastFailureAt = at
 	}
@@ -486,21 +523,21 @@ func (e *Engine) HandleUsage(u UsageInput) {
 		return
 	}
 	weekly, short := ParseQuotaHeaders(u.Headers, at)
-	if weekly != nil && (acc.Weekly == nil || !weekly.ObservedAt.Before(acc.Weekly.ObservedAt)) {
-		if acc.Weekly != nil {
-			// Report the stored window before a newer one replaces it.
-			e.closeWeeklyLocked(acc, now, weekly.ResetAt.Sub(acc.Weekly.ResetAt) > earlyResetGap)
-		}
-		acc.Weekly = weekly
-		acc.ProvisionalOpenAt = time.Time{}
-		acc.WeeklyIdleAt = time.Time{}
-		if weekly.Active(now) {
-			acc.clearWarmupPlan()
-		}
+	if weekly != nil {
+		e.observeWeekly(acc, weekly, false, at, now)
 	}
-	if short != nil && (acc.Short == nil || !short.ObservedAt.Before(acc.Short.ObservedAt)) {
-		acc.Short = short
-		acc.ShortStatus = ""
+	if short != nil {
+		acc.observeShort(short, "", at)
+	}
+	if hasRef && ref.authID == acc.ID && ref.generation != 0 && ref.generation == acc.pendingGeneration {
+		ref.generation = 0
+		e.selections[u.SelectionID] = ref
+		if u.Failed && acc.pendingCount > 0 {
+			acc.pendingCount--
+			if acc.pendingCount == 0 {
+				acc.ProvisionalOpenAt = time.Time{}
+			}
+		}
 	}
 	if hasRef && ref.sessionKey != "" {
 		if s := e.sessions[ref.sessionKey]; s != nil {
@@ -529,11 +566,6 @@ func (e *Engine) assignLocked(id string, now time.Time) {
 	acc := e.ensureAccountLocked(id)
 	acc.LastAssignedAt = now
 	acc.Assignments++
-	if !acc.Weekly.Active(now) {
-		if acc.ProvisionalOpenAt.IsZero() || !acc.ProvisionalOpenAt.Add(weekLength).After(now) {
-			acc.ProvisionalOpenAt = now
-		}
-	}
 	e.dirty = true
 }
 
@@ -593,7 +625,7 @@ func (e *Engine) housekeepingLocked(now time.Time, force bool) {
 		}
 	}
 	for id, acc := range e.accounts {
-		if !referenced[id] && now.Sub(acc.lastActivity()) > staleAccountAfter {
+		if !acc.Draining && !referenced[id] && now.Sub(acc.lastActivity()) > staleAccountAfter && (len(acc.History) == 0 || now.Sub(acc.History[len(acc.History)-1].EndedAt) > 12*weekLength) {
 			delete(e.accounts, id)
 			e.dirty = true
 		}

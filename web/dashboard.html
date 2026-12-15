@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Codex Reorder</title>
+<link rel="icon" href="data:,">
 <style>
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7385; --line: #e3e6ec;
@@ -112,8 +113,6 @@
   #overview small, .metric-label { display: block; color: var(--muted); }
   #overview strong { display: block; margin-top: 3px; font-size: 16px; overflow-wrap: anywhere; }
   #overview .number { font-size: 22px; }
-  #settings { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
-  #settings > summary { font-weight: 600; }
   #config { margin-top: 10px; }
   .link-btn { background: none; border: 0; color: var(--accent); padding: 2px 0; text-align: left; font: inherit; }
   .timeline { list-style: none; margin: 0; padding: 0; }
@@ -151,6 +150,42 @@
     .account-table .sub, .account-table .sub > td { display: block; overflow-x: auto; max-width: 100%; padding: 3px; }
     .account-table .bar { max-width: 100%; }
   }
+  body { font-variant-numeric: tabular-nums; }
+  nav { display:flex; gap:clamp(8px,3vw,36px); border-bottom:1px solid var(--line); }
+  nav button { padding:8px 0 12px; background:none; border:0; color:var(--muted); font-weight:600; border-bottom:2px solid transparent; border-radius:0; }
+  nav button[aria-pressed=true] { color:var(--accent); border-color:currentColor; }
+  button:not(:disabled):hover {filter:brightness(.93)}
+  button:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #accessError { border-left:3px solid var(--bad); background:var(--panel); color:var(--bad); padding:10px 14px; }
+  .facts { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr)); gap:12px; padding:10px 0; overflow-wrap:anywhere; }
+  .facts b {display:block; font-size:18px; margin:4px 0; }
+  .facts small { display:block; color:var(--muted); }
+  .facts .bar {max-width:160px;}
+  .facts .row { align-items:baseline; }
+  .activity-row {display:flex; gap:10px 20px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--line); padding:10px 0; }
+  .activity-row strong {font-weight:600; min-width:7em;}
+  #accounts .account-table {min-width:0}
+  .account-table .sub td {padding:10px 14px}
+  .account-table .sub .facts {grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr))}
+  .account-table td {vertical-align:middle;}
+  hr {margin:22px 0;border:0;border-top:1px solid var(--line)}
+  #tabs {min-width:0}
+  #tabs button:last-child {margin-left:auto}
+  #activity,#utilization,#expiry {min-height:18px}
+  .ledger {min-width:680px;}
+  .ledger td {vertical-align:middle}
+  .ledger td:first-child {overflow-wrap:anywhere;max-width:260px}
+  .ledger .bar {max-width:160px;}
+  summary {cursor:pointer}
+  .account-table .link-btn {overflow-wrap:anywhere}
+  .account-table .sub table {min-width:670px;}
+  #soon:empty {display:none}
+  @media (max-width:700px) {
+    nav button {font-size:13px;}
+    .facts {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .editor {grid-template-columns:minmax(0,1fr)}
+    header {position:static}
+  }
 </style>
 </head>
 <body>
@@ -167,19 +202,34 @@
   </div>
 </header>
 <main>
-  <section>
+  <nav id="tabs" aria-label="面板导航">
+    <button data-tab="accounts" aria-pressed="true">账号总览</button>
+    <button data-tab="sessions">会话与决策</button>
+    <button data-tab="stats">额度统计</button>
+    <button data-tab="settings">设置</button>
+  </nav>
+  <div id="accessError" role="alert" hidden></div>
+  <section data-page="accounts">
     <div id="overview"></div>
     <p class="hint" id="nextReason"></p>
     <div id="warnings"></div>
     <p class="hint err" id="hostError"></p>
-    <details id="settings"><summary>调度设置</summary>
+    <div id="soon" class="hint"></div>
+  </section>
+  <section data-page="settings" hidden>
+    <h2>调度设置</h2>
     <div class="chips" id="config"></div>
     <p class="hint" id="orderHint"></p>
     <div class="actions"><button id="editToggle" type="button">编辑排序</button><button id="warmupToggle" type="button">开窗设置</button></div>
     <div id="editor" hidden></div>
-    <div id="warmupEditor" hidden></div></details>
+    <div id="warmupEditor" hidden></div>
+    <hr>
+    <h2>开窗权限</h2>
+    <p id="accessStatus"></p>
+    <p class="hint">启用模型权限规则时，请在 CPA 注册只允许开窗模型的专用 Key，并配置 warmup_api_key_file。删除该 Key 将导致所有开窗请求无法通过校验，不影响普通会话。</p>
+    <button id="checkKey">仅校验专用 Key</button> <span id="checkResult" role="status"></span>
   </section>
-  <section>
+  <section data-page="accounts">
     <div class="sec-head">
       <h2>账号分配顺序</h2>
       <button id="probeAll" type="button" title="经 CPA 的 api-call 逐个查询各账号的额度（走账号自己的代理），10 分钟内已有数据的账号跳过">刷新额度</button>
@@ -202,16 +252,19 @@
     </dialog>
     <div class="account-list"><div id="accounts" class="empty">输入管理密钥后加载。</div></div>
   </section>
-  <section>
+  <section data-page="sessions" hidden>
     <h2>会话绑定</h2>
     <div id="sessions" class="empty"></div>
   </section>
-  <section>
+  <section data-page="sessions" hidden>
     <div class="sec-head"><h2>分配时间线</h2>
       <label>会话 <input type="search" id="sessionFilter" placeholder="筛选会话标识"></label>
       <span class="hint">最近 300 条分配决策，粘性命中仅计数</span></div>
     <ol id="historyList" class="timeline"></ol><div id="historyEmpty" class="empty"></div>
   </section>
+  <section data-page="stats" hidden><h2>调度摘要</h2><div id="activity"></div></section>
+  <section data-page="stats" hidden><h2>周额度利用率</h2><div id="utilization"></div></section>
+  <section data-page="stats" hidden><h2>未来 72 小时重置</h2><div id="expiry"></div></section>
 </main>
 <script>
 "use strict";
@@ -272,29 +325,30 @@
   }
 
   const FIELD = {
-    sessions: "活跃会话少的优先", priority: "CPA 优先级高的优先", unopened_first: "周额度未开窗的优先",
+    sessions: "有效绑定少的优先", priority: "CPA 优先级高的优先", unopened_first: "周额度未开窗的优先",
     unopened_last: "周额度未开窗的靠后", urgency: "紧迫度高的优先", reset: "周额度先重置的优先", remaining: "剩余额度多的优先",
   };
   const DECIDED = { only: "唯一候选", exhausted: "其余账号额度用尽", fallback: "各项打平，按最久未分配" };
   const RANK_MARK = ["①", "②", "③", "④", "⑤", "⑥", "⑦"];
   const pluginID = (location.pathname.match(/\/v0\/resource\/plugins\/([^/]+)\//) || [])[1] || "codex-reorder";
   const previewURL = prefix + "/v0/management/codex-reorder/preview";
-  const configURL = prefix + "/v0/management/plugins/" + encodeURIComponent(pluginID) + "/config";
+  const configURL = prefix + "/v8/management/config/plugins/configs/" + encodeURIComponent(pluginID);
   const fmtMult = (m) => (m && m !== 1 ? ` <span class="badge b-info">×${esc(m)}</span>` : "");
 
-  const UNOPENED = ["refreshed", "idle", "unknown"];
+  const UNOPENED = ["refreshed", "idle"];
 
   // warmupLine describes the automatic window opening of an unopened account.
   function warmupLine(a, now) {
     const mode = (last && last.config.warmup && last.config.warmup.mode) || "off";
     const ago = isSet(a.warmup_last_at) ? esc(since(a.warmup_last_at, now)) + "前" : "";
-    if (a.warmup_forced) return `<div class="muted">已排队，马上开窗</div>`;
+    if (a.warmup_pending) return `<div class="muted">开窗请求处理中</div>`;
     switch (a.warmup_last_result) {
+      case "confirmed": return `<div class="ok">${ago}已确认开窗</div>`;
       case "failed":
         if (a.warmup_done) break;
         return `<div><span class="badge b-bad" title="${esc(a.warmup_last_error || "")}">开窗失败</span> <span class="muted">${ago}${isSet(a.warmup_plan_at) && mode !== "off" ? "，" + esc(fmtTime(a.warmup_plan_at)) + " 再试" : ""}</span></div>`;
       case "not_opened":
-        if (a.warmup_done) return `<div class="muted" title="请求成功了，但响应里没有出现在计时的周窗口，可能所选模型有独立额度">${ago}已发开窗请求，但周窗口没开</div>`;
+        if (a.warmup_done) return `<div class="muted" title="请求成功了，但响应里没有出现在计时的周窗口，可能所选模型有独立额度">${ago}已发开窗请求，但未确认周窗口开启</div>`;
         break;
       case "sent":
         if (a.warmup_done) return `<div class="muted">${ago}已发开窗请求，等待额度数据</div>`;
@@ -309,22 +363,22 @@
   }
 
   function weeklyCell(a, now) {
-    if (UNOPENED.includes(a.weekly_state)) return weeklyUnopened(a, now) + warmupLine(a, now);
+    if (UNOPENED.includes(a.weekly_state)) return weeklyUnopened(a, now);
     if (a.weekly_state === "open" && a.weekly) {
       return `${bar(a.weekly.used_percent)}<div>已用 ${esc(Math.round(a.weekly.used_percent))}%${fmtMult(a.multiplier)} · ${esc(fmtTime(a.weekly.reset_at))} 重置</div><div class="muted">还剩 ${esc(until(a.weekly.reset_at, now))}</div>`;
     }
-    if (a.weekly_state === "provisional") return `<span class="badge b-info">刚分配，等待额度数据</span>${fmtMult(a.multiplier)}<div class="muted">按 ${esc(fmtTime(a.reset_at))} 重置估算</div>`;
+    if (a.weekly_state === "provisional") return `<span class="badge b-info">刚分配，等待额度数据</span>${fmtMult(a.multiplier)}<div class="muted">暂不自动开窗</div>`;
     return weeklyUnopened(a, now);
   }
 
   function weeklyUnopened(a, now) {
     if (a.weekly_state === "refreshed") return `<span class="badge b-warn">未开窗</span>${fmtMult(a.multiplier)}<div class="muted">上个周窗口 ${esc(fmtTime(a.weekly && a.weekly.reset_at))} 已重置，之后没用过</div>`;
-    if (a.weekly_state === "idle") return `<span class="badge b-warn">未开窗</span>${fmtMult(a.multiplier)}<div class="muted">额度查询确认${isSet(a.last_probe_at) ? "（" + esc(since(a.last_probe_at, now)) + "前）" : ""}</div>`;
-    return `<span class="badge b-muted">无数据</span>${fmtMult(a.multiplier)}<div class="muted">按未开窗算</div>`;
+    if (a.weekly_state === "idle") return `<span class="badge b-warn">未开窗</span>${fmtMult(a.multiplier)}<div class="muted">额度查询确认${isSet(a.weekly_idle_at) ? "（" + esc(since(a.weekly_idle_at, now)) + "前）" : ""}</div>`;
+    return `<span class="badge b-muted">未知</span>${fmtMult(a.multiplier)}<div class="muted">请查询额度</div>`;
   }
 
   function urgencyCell(a, coef) {
-    if (!isSet(a.urgency_at)) return `<span class="muted">—</span>`;
+    if (["unknown","provisional"].includes(a.weekly_state) || !isSet(a.urgency_at)) return `<span class="muted">—</span>`;
     const minutes = Math.round((a.remaining_percent || 0) * (a.multiplier || 1) * coef);
     return `${esc(fmtTime(a.urgency_at))}<div class="muted">剩余 ${esc(Math.round(a.remaining_percent || 0))}% 抵 ${esc(fmtDur(minutes * 60000))}</div>`;
   }
@@ -372,14 +426,13 @@
 
   function probeCell(a, now) {
     let btn = a.in_host && !a.disabled ? `<button class="sm" type="button" data-probe="${esc(a.id)}" ${probing ? "disabled" : ""}>查询</button>` : "";
-    if (btn && UNOPENED.includes(a.weekly_state) && !a.warmup_forced) {
+    if (btn && a.auth_index && !a.unavailable && !a.exhausted && !(new Date(a.next_retry_after)>now) && UNOPENED.includes(a.weekly_state) && !a.draining && !a.warmup_pending) {
       btn += ` <button class="sm" type="button" data-warmup="${esc(a.id)}" title="向这个号发一个极简请求，让周额度开始计时">立即开窗</button>`;
     }
-    if (!isSet(a.last_probe_at)) return btn ? `${btn}<div class="muted">未查询过</div>` : `<span class="muted">—</span>`;
-    const when = `<div class="muted">${esc(since(a.last_probe_at, now))}前</div>`;
+    if (!isSet(a.last_probe_at)) return btn || "—";
     return a.last_probe_error
-      ? `${btn}<div><span class="badge b-bad" title="${esc(a.last_probe_error)}">查询失败</span></div>${when}`
-      : `${btn}${when}`;
+      ? `${btn}<div><span class="badge b-bad" title="${esc(a.last_probe_error)}">查询失败</span></div>`
+      : btn;
   }
 
   function currentAccounts(data) {
@@ -393,7 +446,7 @@
     }
     const order = data.config.order || [];
     const coef = data.config.urgency_minutes_per_percent || 0;
-    const byAccount = {};
+    const byAccount = Object.create(null);
     for (const s of data.sessions || []) (byAccount[s.auth_id] = byAccount[s.auth_id] || []).push(s);
     const rows = currentAccounts(data).map((a) => {
       const order = a.order > 0 ? `<span class="order ${a.order === 1 ? "next" : ""}">${a.order}</span>` : `<span class="muted">—</span>`;
@@ -402,23 +455,33 @@
       let html = `<tr class="clickable ${open ? "expanded" : ""}" data-id="${esc(a.id)}">
         <td>${order}</td>
         <td><button class="link-btn" type="button" aria-expanded="${open}" data-expand="${esc(a.id)}" aria-label="${esc(nameOf(a.id))}账号详情">${esc(nameOf(a.id))} ${open ? "▴" : "▾"}</button>${nameOf(a.id) !== a.id ? `<div class="muted mono">${esc(a.id)}</div>` : ""}</td>
-        <td>${accountStatus(a, now)}${a.priority ? `<div class="muted">优先级 ${esc(a.priority)}</div>` : ""}</td>
+        <td>${accountStatus(a, now)}${a.draining ? ' <span class="badge b-warn">暂停新分配</span>' : ""}${a.priority ? `<div class="muted">优先级 ${esc(a.priority)}</div>` : ""}</td>
         <td><span class="mobile-label">会话</span><span class="load">${esc(a.active_sessions)}</span>${sessions.length ? `<div class="muted">${open ? "收起" : "展开"}会话</div>` : ""}</td>
         <td><span class="mobile-label">周额度</span>${weeklyCell(a, now)}</td>
-        <td><span class="mobile-label">紧迫度</span>${urgencyCell(a, coef)}</td>
-        <td><span class="mobile-label">5 小时 / 生图</span>${shortCell(a, now)}${imageLine(a, now)}</td>
-        <td><span class="mobile-label">最近分配</span>${esc(since(a.last_assigned_at, now))}${isSet(a.last_assigned_at) ? " 前" : ""}<div class="muted">累计 ${esc(a.assignments || 0)} 次</div></td>
-        <td><span class="mobile-label">最近失败</span>${a.last_failure_status ? `<span class="badge b-warn">${esc(a.last_failure_status)}</span><div class="muted">${esc(since(a.last_failure_at, now))}前</div>` : `<span class="muted">—</span>`}</td>
-        <td><span class="mobile-label">额度查询</span>${probeCell(a, now)}</td>
+        <td><span class="mobile-label">5 小时</span>${shortCell(a, now)}</td>
+        <td><span class="mobile-label">操作</span>${probeCell(a, now)}</td>
       </tr>`;
-      if (open && sessions.length) {
-        html += `<tr class="sub"><td colspan="10">${sessionTable(sessions, now, false)}</td></tr>`;
+      if (open) {
+        const recent = sessions.filter(s => now-new Date(s.last_seen_at)<300000).length;
+        const pause = a.in_host ? `<button class="sm" data-drain="${esc(a.id)}">${a.draining ? "恢复分配" : "暂停新分配"}</button>` : "";
+        html += `<tr class="sub"><td colspan="7">
+          <div class="row">${pause}<span class="mono">${esc(a.id)}</span>
+          <span class="muted">有效绑定 ${sessions.length} · 近 5 分钟活跃 ${recent}${a.draining && !sessions.length ? " · 绑定已清空" : ""}</span></div>
+          <div class="facts">
+            <div><small>紧迫度 · 折算到期</small>${urgencyCell(a, coef)}</div>
+            <div><small>上次分配 · 累计 ${esc(a.assignments)} 次</small>${esc(fmtTime(a.last_assigned_at))}</div>
+            <div><small>上次上游失败</small>${esc(a.last_failure_status || "")} ${esc(fmtTime(a.last_failure_at))}</div>
+            <div><small>周额度观测 / 主动查询</small>${esc(fmtTime(a.weekly?.observed_at || a.weekly_idle_at))} / ${esc(fmtTime(a.last_probe_at))}</div>
+            <div><small>生图额度</small>${imageLine(a,now) || "—"}</div>
+            <div><small>开窗记录</small>${warmupLine(a,now) || "—"}</div>
+          </div>
+          ${sessions.length ? sessionTable(sessions, now, false) : ""}</td></tr>`;
       }
       return html;
     });
     $("accounts").className = "";
     $("accounts").innerHTML = rows.length ? `<table class="account-table"><thead><tr>
-      <th>顺序</th><th>账号</th><th>${headerFor(order, ["priority"], "状态")}</th><th>${headerFor(order, ["sessions"], "活跃会话")}</th><th>${headerFor(order, ["unopened_first", "unopened_last", "reset", "remaining"], "周额度")}</th><th>${headerFor(order, ["urgency"], "紧迫度（折算到期）")}</th><th>5 小时 / 生图</th><th>最近分配</th><th>最近失败</th><th>额度查询</th>
+      <th>顺序</th><th>账号</th><th>${headerFor(order, ["priority"], "状态")}</th><th>${headerFor(order, ["sessions"], "有效绑定")}</th><th>${headerFor(order, ["unopened_first", "unopened_last", "reset", "remaining"], "周额度")}</th><th>5 小时</th><th>操作</th>
     </tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty">还没有 Codex 账号。</div>`;
   }
 
@@ -493,7 +556,7 @@
           const resp = await fetch(stateURL + "?decision_id=" + encodeURIComponent(d.id), { headers: authHeaders(), cache: "no-store" });
           if (!resp.ok) throw new Error(resp.status === 404 ? "记录已过期" : "HTTP " + resp.status);
           const record = await resp.json();
-          const rows = (record.ranking || []).map(r => `<li>${esc(nameOf(r.auth_id))} · 活跃 ${esc(r.load)} · 周额度剩余 ${esc(Math.round(r.remaining_percent))}%${r.multiplier > 1 ? " ×" + esc(r.multiplier) : ""} · ${r.opened ? esc(fmtTime(r.reset_at)) + " 重置" : "未开窗"} · 紧迫度 ${esc(fmtTime(r.urgency_at))}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度耗尽" : ""}</li>`);
+          const rows = (record.ranking || []).map(r => `<li>${esc(nameOf(r.auth_id))} · 绑定 ${esc(r.load)} · ${rankLabel(r)}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度耗尽" : ""}</li>`);
           box.innerHTML = `<div class="muted">决定规则 · ${esc(FIELD[d.decided_by] || DECIDED[d.decided_by] || d.decided_by || "—")}</div><ol>${rows.join("")}</ol>`;
         } catch (e) {
           loaded = false;
@@ -563,18 +626,124 @@
   document.addEventListener("click", e => {
     const btn = e.target.closest("button[data-session]");
     if (!btn) return;
+    selectPage("sessions");
     sessionFilter = btn.dataset.session;
     $("sessionFilter").value = sessionFilter;
     renderTimeline();
     $("sessionFilter").focus();
   });
 
+  function selectPage(page) {
+    document.querySelectorAll("[data-page]").forEach(el => el.hidden = el.dataset.page !== page);
+    document.querySelectorAll("[data-tab]").forEach(el => el.setAttribute("aria-pressed", el.dataset.tab === page));
+    if (page === "stats" && last) renderStats(last, new Date(last.now));
+  }
+  $("tabs").addEventListener("click", e => { if (e.target.dataset.tab) selectPage(e.target.dataset.tab); });
+
+  function rankLabel(r) {
+    if (r.weekly_state === "unknown") return "周额度未知";
+    if (r.weekly_state === "provisional") return "请求待确认";
+    return (r.opened ? "剩余 " + esc(Math.round(r.remaining_percent)) + "% · " + esc(fmtTime(r.reset_at)) + " 重置" : "未开窗") +
+      fmtMult(r.multiplier) + " · 紧迫度 " + esc(fmtTime(r.urgency_at));
+  }
+
+  async function manage(action, body) {
+    const response = await fetch(prefix + "/v0/management/codex-reorder/" + action, {
+      method:"POST", headers:authHeaders({"Content-Type":"application/json"}), body:JSON.stringify(body)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || "HTTP " + response.status);
+    return result;
+  }
+  async function toggleDrain(id) {
+    const a = last?.accounts.find(a => a.id === id);
+    if (!a) return;
+    const msg = a.draining ? "恢复接收新请求？" :
+      "暂停新分配？已有绑定继续使用。暂停期间不接收新会话、改绑、生图和开窗。如果所有候选都暂停，新请求将失败。";
+    if (!confirm(nameOf(id) + " · " + msg + (last.config.state_path ? "" : " 当前未启用状态持久化，重启后失效。"))) return;
+    try { await manage("drain", {auth_id:id,draining:!a.draining}); }
+    catch (err) { alert(err.message); }
+    await load(true);
+  }
+  $("checkKey").onclick = async () => {
+    $("checkKey").disabled = true;
+    $("checkResult").textContent = "校验中…";
+    try {
+      const r = await manage("access-check", {});
+      $("checkResult").textContent = r.configured ? "校验通过" : "未配置专用 Key";
+    } catch (err) { $("checkResult").textContent = err.message; }
+    finally { $("checkKey").disabled = false; await load(true); }
+  };
+
+  const hours = 3600000;
+  const sum = (items, value) => items.reduce((s,x) => s + value(x), 0);
+  const weightedLeft = a => (100-a.weekly.used_percent)*a.multiplier/100;
+  const fresh = (a,now) => isSet(a.weekly.observed_at) && now-new Date(a.weekly.observed_at)<=hours;
+  function pool(data, now) {
+    const open = currentAccounts(data).filter(a => a.weekly_state==="open" && a.weekly && !a.disabled);
+    const due = open.filter(a => new Date(a.weekly.reset_at)-now<=72*hours)
+      .sort((a,b)=>new Date(a.weekly.reset_at)-new Date(b.weekly.reset_at));
+    return {open,due};
+  }
+  function report(data,now) {
+    const {access={},key_configured:key} = data.warmup || {};
+    $("accessError").hidden = !access.error;
+    $("accessError").textContent = access.error ?
+      `开窗暂停 · ${access.error}。请在设置中核对专用 Key 和本机管理端口。${fmtTime(access.retry_at)} 后有任务时重试。` : "";
+    $("accessStatus").textContent = "专用 Key · " + (!key ? "未配置" : !isSet(access.checked_at) ? "已配置，未校验" :
+      (access.error ? "校验失败" : "校验通过") + " · " + fmtTime(access.checked_at));
+    $("checkKey").hidden = !key;
+    const {open,due}=pool(data,now), today=due.filter(a=>new Date(a.weekly.reset_at)-now<=24*hours);
+    const text = rows => {
+      const measured=rows.filter(a=>fresh(a,now));
+      const quantity=measured.length ? "约 "+sum(measured,weightedLeft).toFixed(2)+" 份" : "无新观测";
+      return rows.length ? `${rows.length} 个 · ${quantity}${measured.length<rows.length ? "（"+(rows.length-measured.length)+" 个过旧）" : ""}` : "0 个";
+    };
+    $("soon").textContent = data.host_error ? "" : `已开窗 ${text(open)}　/　24 小时内重置 ${text(today)}　/　72 小时内重置 ${text(due)}　·　按套餐倍数折算剩余，仅计一小时内的观测`;
+    if (!$("activity").closest("section").hidden) renderStats(data,now);
+  }
+
+  function renderStats(data,now) {
+    const v=data.activity || {}, p=v.picks || {}, sessions=(p.new||0)+(p.rebind||0)+(p.sticky||0)+(p.held||0);
+    const fact=(label,n)=>`<div><small>${esc(label)}</small><b>${esc(n)}</b></div>`;
+    const row=(title,counts,names)=>`<div class="activity-row"><strong>${title}</strong>${Object.entries(counts||{}).sort((a,b)=>b[1]-a[1])
+      .map(([key,n])=>`<span>${esc(names[key]||key)}　<b>${esc(n)}</b></span>`).join("") || "暂无"}</div>`;
+    $("activity").innerHTML=`<p class="hint">最近 24 小时 · 每 5 分钟汇总 · 首个有流量的时段 ${fmtTime(v.since)} · 不含开窗</p>
+      <div class="facts">${fact("调度总数",sum(Object.values(p),n=>n))}${fact("新绑定",p.new||0)}${fact("改绑",p.rebind||0)}
+      ${fact("普通会话复用率",sessions ? ((p.sticky||0)*100/sessions).toFixed(1)+"%" : "—")}${fact("上游执行回报",v.usage||0)}</div>
+      ${row("新绑定决胜规则",v.rules,{...FIELD,...DECIDED})}
+      ${row("改绑原因",v.moves,{missing:"CPA 未提供原账号",exhausted:"已知额度耗尽",other:"其他"})}
+      ${row("上游失败状态码",v.failures,{error:"无状态码"})}
+      <div class="hint">上游失败不等于用户请求失败；复用率不代表缓存命中率。</div>`;
+    const {due}=pool(data,now);
+    const table=(heads,rows,empty)=>rows.length ? `<table class="ledger"><thead><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>` : `<p class="muted">${empty}</p>`;
+    $("expiry").innerHTML=table(["账号","重置时间","倒计时","剩余","折算份数","观测于"],due.map(a=>`<tr>
+      <td>${esc(nameOf(a.id))}${fmtMult(a.multiplier)}</td><td>${fmtTime(a.weekly.reset_at)}</td><td>${until(a.weekly.reset_at,now)}</td>
+      <td>${esc(Math.round(100-a.weekly.used_percent))}%</td><td>${fresh(a,now)?weightedLeft(a).toFixed(2):"数据较旧，未计入"}</td>
+      <td>${fmtTime(a.weekly.observed_at)}</td></tr>`),"暂无即将重置的已开窗账号。");
+    const all=(data.accounts||[]).flatMap(a=>a.window_history||[]).sort((a,b)=>new Date(b.ended_at)-new Date(a.ended_at));
+    const valid=all.filter(x=>x.trusted), weight=sum(valid,x=>x.mult);
+    const avg=items=>items.length ? (sum(items,x=>x.used_pct)/items.length).toFixed(1)+"%" : "—";
+    const reasons={idle:"提前观测到未开窗",expired:"正常到期",replaced:"提前变化",stale:"观测过旧",unknown:"无法确认"};
+    const recent=all.map(x=>`<tr><td>${esc(nameOf(x.auth))}${fmtMult(x.mult)}</td><td>${fmtTime(x.ended_at)}</td>
+      <td>${esc(reasons[x.reason]||"未知")}</td><td>${fmtTime(x.last_observed_at)}</td>
+      <td>${bar(x.used_pct)}${esc(x.used_pct)}%</td><td>${x.trusted?(x.unused/100).toFixed(2):"未计入"}</td></tr>`);
+    const groups=Object.groupBy ? Object.groupBy(valid,x=>x.auth) : valid.reduce((g,x)=>{(g[x.auth]??=[]).push(x);return g},Object.create(null));
+    const accounts=Object.entries(groups).map(([id,items])=>`<tr><td>${esc(nameOf(id))}</td><td>${items.length}</td><td>${avg(items)}</td><td>${sum(items,x=>x.unused/100).toFixed(2)}</td></tr>`);
+    $("utilization").innerHTML=`<p class="hint">每个账号保留最近 12 个窗口。仅计正常到期且最后观测距重置不超过一小时的窗口；剩余量是估算值，不是实测损失。</p>
+      <div class="facts">${fact("有效 / 全部窗口",valid.length+" / "+all.length)}${fact("平均使用率",avg(valid))}
+      ${fact("按套餐加权",weight?(sum(valid,x=>x.used_pct*x.mult)/weight).toFixed(1)+"%":"—")}
+      ${fact("已耗尽窗口",valid.filter(x=>x.used_pct>=100).length)}${fact("到期剩余 · 标准份",weight?(sum(valid,x=>x.unused)/100).toFixed(2):"—")}</div>
+      ${table(["账号","有效窗口","平均使用率","剩余折算"],accounts,"尚无有效的到期样本。")}
+      <h3>窗口记录</h3>${table(["账号","结束时间","分类","末次观测","已用","剩余折算"],recent,"升级后开始记录，旧数据不会补算。")}`;
+  }
+
   function render(data) {
     last = data;
     const now = new Date(data.now);
     const focused = document.activeElement;
     const focusArea = focused?.closest("#accounts, #sessions, #overview");
-    const action = focusArea && ["expand", "probe", "warmup", "session"].find(key => focused.dataset[key]);
+    const action = focusArea && ["expand", "probe", "warmup", "session", "drain"].find(key => focused.dataset[key]);
     $("version").textContent = "v" + data.version;
     const c = data.config;
     const order = c.order || [];
@@ -582,7 +751,7 @@
     $("config").innerHTML = [
       `紧迫度：剩余 1% 抵 ${esc(c.urgency_minutes_per_percent)} 分钟`,
       plans ? `${esc(plans)} 个账号设了套餐倍数` : "套餐倍数全部为 1",
-      `粘性有效期 ${esc(fmtDur(c.session_ttl_seconds * 1000))}`,
+      `黏性有效期 ${esc(fmtDur(c.session_ttl_seconds * 1000))}`,
       "原账号服务不了即改绑，不转回",
       `有效会话 ${esc((data.sessions || []).length)} 个`,
       c.state_path ? `状态文件 ${esc(c.state_path)}` : "状态不保存",
@@ -590,21 +759,29 @@
       warmupChip(c.warmup, data.warmup),
     ].map((t) => `<span class="chip">${t}</span>`).join("");
     $("orderHint").innerHTML = "新会话排序：" + (order.length ? order.map((f, i) => `${RANK_MARK[i] || i + 1} ${esc(FIELD[f] || f)}`).join(" → ") : "（未配置，按最久未分配轮流）") +
-      "。靠前的先比，打平才比下一条；已知额度用尽的账号固定排最后。已有会话在粘性有效期内固定在原账号，不参与排序。";
+      "。靠前的先比，打平才比下一条；已知额度用尽的账号固定排最后。已有会话在黏性有效期内固定在原账号，不参与排序。";
     if (!data.host_error) {
       const accounts = currentAccounts(data);
       const available = accounts.filter(a => a.order > 0 && !a.exhausted).length;
-      const attention = accounts.filter(a => !a.disabled && (a.exhausted || a.unavailable || new Date(a.next_retry_after) > now)).length;
+      const attention = accounts.filter(a => !a.order || a.exhausted).length;
+      const paused = accounts.filter(a => a.draining).length;
+      const exhausted = accounts.filter(a => a.exhausted).length;
+      const idle = accounts.filter(a => UNOPENED.includes(a.weekly_state)).length;
       const next = accounts.find(a => a.order === 1);
       const recent = history.find(d => d.kind === "rebind");
-      $("overview").innerHTML = `<div><small>可用账号</small><strong class="number">${available}</strong></div>
-        <div><small>耗尽或不可用</small><strong class="number">${attention}</strong></div>
+      $("overview").innerHTML = `<div><small>可分配账号</small><strong class="number">${available}</strong><small>未开窗 ${idle} · 绑定 ${(data.sessions||[]).length}</small></div>
+        <div><small>不可分配</small><strong class="number">${attention}</strong><small>耗尽 ${exhausted} · 暂停 ${paused}</small></div>
         <div><small>预计下个新会话</small><strong>${next ? esc(nameOf(next.id)) : "无候选"}</strong></div>
         <div><small>最近改绑</small>${recent ? `<button class="link-btn" data-session="${esc(recent.session)}">${esc(fmtTime(recent.at))} · ${esc(nameOf(recent.auth_id))}</button>` : "<strong>近期记录中无改绑</strong>"}</div>`;
       $("nextReason").textContent = data.next_reason || "";
     }
+    if (data.host_error) {
+      $("overview").textContent="当前无法读取账号，请稍后刷新。";
+      $("nextReason").textContent="";
+    }
     $("warnings").innerHTML = (c.warnings || []).map((w) => `<p class="warn-line">⚠ 配置提醒：${esc(w)}</p>`).join("");
     $("hostError").textContent = data.host_error ? "读取 CPA 账号列表失败：" + data.host_error : "";
+    report(data,now);
     renderBatch(data.warmup_batch);
     renderAccounts(data, now);
     renderSessions(data, now);
@@ -616,9 +793,9 @@
   // Only the rules the plugin knows can be added, in any order. The two
   // "unopened" rules contradict each other, so adding one replaces the other.
   const RULES = {
-    sessions: { label: "活跃会话少的优先", hint: "均摊会话，控制单号并发" },
+    sessions: { label: "有效绑定少的优先", hint: "均摊会话，控制单号并发" },
     priority: { label: "CPA 优先级高的优先", hint: "按 CPA 里给账号设的 priority" },
-    unopened_first: { label: "周额度未开窗的优先", hint: "周额度窗口没在计时的号先用（无数据、上个窗口重置后没再用、查询确认未开窗）", group: "unopened" },
+    unopened_first: { label: "周额度未开窗的优先", hint: "周额度窗口没在计时的号先用（已重置或查询确认未开窗；未知账号排在两组之间）", group: "unopened" },
     unopened_last: { label: "周额度未开窗的靠后", hint: "周额度窗口没在计时的号后用", group: "unopened" },
     urgency: { label: "紧迫度高的优先", hint: "重置时间减去剩余额度折算的时间，早的先用" },
     reset: { label: "周额度先重置的优先", hint: "纯粹按到期先后" },
@@ -631,6 +808,44 @@
 
   function authHeaders(extra) {
     return Object.assign({ Authorization: "Bearer " + (sessionStorage.getItem(KEY_STORAGE) || "") }, extra || {});
+  }
+
+  // Bind each editor to the file revision at edit start, not at save time.
+  // Never fetch or write the full CPA configuration.
+  const revisions = new Map();
+  async function beginEdit(kind) {
+    const resp = await fetch(configURL,{headers:authHeaders(),cache:"no-store"});
+    const tag = resp.headers.get("ETag");
+    if (!resp.ok || !tag || tag.startsWith("W/")) throw new Error("无法获取 CPA v8 配置版本，请检查管理权限及 CPA 版本（至少 8.0.44）");
+    const value = await resp.json();
+    if (!value || typeof value!=="object" || Array.isArray(value)) throw new Error("插件配置不是对象");
+    revisions.set(kind,{tag,value});
+  }
+  async function writeConfig(kind,patch) {
+    const revision=revisions.get(kind);
+    if (!revision) throw new Error("请关闭并重新打开设置，获取最新配置");
+    const {tag,value}=revision;
+    // v8 merges maps recursively. When a multiplier is removed, replace
+    // exactly this plugin's object once, preserving all unrelated fields.
+    const plans=patch.plan_multipliers;
+    const replace=plans && Object.keys(value.plan_multipliers||{}).some(k=>!Object.hasOwn(plans,k));
+    const next={...value,...patch};
+    const resp=await fetch(configURL,{
+      method:replace?"PUT":"PATCH", headers:authHeaders({"Content-Type":"application/json","If-Match":tag}),
+      body:JSON.stringify(replace?next:patch)
+    });
+    if (resp.status===409 || resp.status===412) {
+      revisions.delete(kind);
+      await load(true);
+      throw new Error("配置已被其他操作修改，未覆盖。请收起并重新打开编辑器后再修改。");
+    }
+    if (!resp.ok) {
+      const data=await resp.json().catch(()=>({}));
+      throw new Error(data.message||data.error||"HTTP "+resp.status);
+    }
+    revisions.delete(kind);
+    const newTag=resp.headers.get("ETag");
+    if (newTag) revisions.set(kind,{tag:newTag,value:next});
   }
 
   // normalizeOrder keeps known rules once and one rule per group.
@@ -649,7 +864,7 @@
     const order = normalizeOrder(c.order);
     const note = order.join(",") !== (c.order || []).join(",")
       ? "当前配置里有重复或无法识别的规则，编辑器已整理掉；保存后才会写回配置。" : "";
-    const plans = {};
+    const plans = Object.create(null);
     for (const a of (last && last.accounts) || []) plans[a.id] = (c.plan_multipliers || {})[a.id] || 1;
     for (const [id, m] of Object.entries(c.plan_multipliers || {})) plans[id] = m;
     return { order, note, coef: c.urgency_minutes_per_percent, plans };
@@ -665,7 +880,7 @@
   }
 
   function draftBody(d) {
-    const plans = {};
+    const plans = Object.create(null);
     for (const [id, m] of Object.entries(d.plans)) {
       const v = Number(m);
       if (isFinite(v) && v > 0 && v !== 1) plans[id] = v;
@@ -703,14 +918,23 @@
     }).join("");
     const accounts = currentAccounts(last);
     const planRows = accounts.map((a) => `<tr><td>${accountName(a)}</td><td><input type="number" min="0.1" step="any" data-plan="${esc(a.id)}" value="${esc(d.plans[a.id] || 1)}"></td></tr>`).join("");
+    const presets = {balanced:"priority,sessions,unopened_first,urgency", quota:"priority,urgency"};
+    const mode=Object.keys(presets).find(k=>presets[k]===d.order.join(",")) || "custom";
     $("editor").innerHTML = `<div class="editor">
       <div>
-        <h3>排序规则（上面的先比，打平才比下一条）</h3>
+        <label>策略 <select id="preset">
+          <option value="balanced" ${mode==="balanced"?"selected":""}>均衡优先 · 默认</option>
+          <option value="quota" ${mode==="quota"?"selected":""}>额度优先 · 临期优先消耗</option>
+          <option value="custom" ${mode==="custom"?"selected":""}>自定义排序</option>
+        </select></label>
+        <p class="hint">均衡优先先分散会话，再看开窗和额度。额度优先在同优先级内只看紧迫度，可能集中到少数账号。</p>
+        <details id="advancedOrder" ${mode==="custom" || d.advanced ? "open" : ""}><summary>高级排序与紧迫度系数</summary>
         ${d.note ? `<p class="warn-line">${esc(d.note)}</p>` : ""}
         <ul class="rules" id="rules">${rows || `<li class="off"><span class="grow muted">没有规则：按最久没分配过的账号轮流。</span></li>`}</ul>
         <div class="field-row">${options ? `<select id="addRule"><option value="">＋ 添加规则…</option>${options}</select>` : `<span class="muted">所有规则都已添加。</span>`}</div>
         <p class="hint">拖动或用箭头调整先后。已知额度用尽的账号始终排最后。</p>
         <div class="field-row"><b>紧迫度系数</b>剩余 1% 抵 <input type="number" id="coef" min="0" step="any" value="${esc(d.coef)}"> 分钟<span class="muted">（只影响紧迫度）</span></div>
+        </details>
         <details ${Object.values(d.plans).some((m) => Number(m) !== 1) ? "open" : ""}><summary>套餐倍数（Plus / Team 普通席位 1，Team Pro 席位与 Pro 100 刀 10，Pro 200 刀 20，500 刀 50）</summary>
           ${planRows ? `<table><tbody>${planRows}</tbody></table>` : `<div class="empty">还没有账号。</div>`}</details>
       </div>
@@ -723,7 +947,7 @@
           <button type="button" id="defaultDraft">恢复默认</button>
           <span id="saveStatus" class="muted"></span>
         </div>
-        <p class="hint">保存会通过 CPA 管理接口写入 config.yaml（保留注释），CPA 自动重载后生效。只影响之后的新会话，已绑定的会话不会换号。</p>
+        <p class="hint">保存会按配置版本写入 config.yaml；删除套餐倍数时将整体替换本插件配置，块内注释可能丢失，CPA 自动重载后生效。只影响之后的新会话，已绑定的会话不会换号。</p>
       </div>
     </div>`;
     schedulePreview();
@@ -739,7 +963,7 @@
       if (other && pos[r.auth_id] != null && pos[r.auth_id] !== i) {
         move = pos[r.auth_id] > i ? ` <span class="moved-up">↑${pos[r.auth_id] - i}</span>` : ` <span class="moved-down">↓${i - pos[r.auth_id]}</span>`;
       }
-      return `<li><b>${esc(nameOf(r.auth_id))}</b>${move}<div class="muted">活跃 ${esc(r.load)} · ${r.opened ? "周额度 " + esc(fmtTime(r.reset_at)) + " 重置" : "周额度未开窗"} · 剩余 ${esc(Math.round(r.remaining_percent))}%${r.multiplier && r.multiplier !== 1 ? " ×" + esc(r.multiplier) : ""} · 紧迫度 ${esc(fmtTime(r.urgency_at))}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度用尽" : ""}</div></li>`;
+      return `<li><b>${esc(nameOf(r.auth_id))}</b>${move}<div class="muted">绑定 ${esc(r.load)} · ${rankLabel(r)}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度用尽" : ""}</div></li>`;
     }).join("");
     return `<ol>${items}</ol><div class="hint">下一个新会话：${esc(nameOf(entries[0].auth_id))}；${esc(view.reason || "")}</div>`;
   }
@@ -798,11 +1022,7 @@
     $("saveOrder").disabled = true;
     $("saveStatus").textContent = "保存中…";
     try {
-      const resp = await fetch(configURL, { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body) });
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        throw new Error(data.message || data.error || "HTTP " + resp.status);
-      }
+      await writeConfig("order",body);
       $("saveStatus").textContent = "已写入配置，等待 CPA 重载…";
       for (let i = 0; i < 30; i++) {
         await new Promise((r) => setTimeout(r, 500));
@@ -820,10 +1040,14 @@
     }
   }
 
-  $("editToggle").addEventListener("click", () => {
+  $("editToggle").addEventListener("click", async () => {
     const box = $("editor");
     if (box.hidden) {
       if (!last) return;
+      $("editToggle").disabled=true;
+      try { await beginEdit("order"); await load(true); }
+      catch (err) {alert(err.message); return;}
+      finally { $("editToggle").disabled=false; }
       draft = draftFromConfig(last.config);
       box.hidden = false;
       $("editToggle").textContent = "收起排序编辑";
@@ -865,6 +1089,12 @@
   });
 
   $("editor").addEventListener("change", (e) => {
+    if (draft && e.target.id==="preset") {
+      const mode=e.target.value;
+      if (mode==="custom") { draft.advanced=true; $("advancedOrder").open=true; return; }
+      draft.order=mode==="balanced"?["priority","sessions","unopened_first","urgency"]:["priority","urgency"];
+      draft.note=""; draft.advanced=false; savedNote=""; return renderEditor();
+    }
     if (!draft || e.target.id !== "addRule" || !e.target.value) return;
     savedNote = "";
     addRule(e.target.value);
@@ -1033,8 +1263,6 @@
       <div class="field-row" style="margin:0"><input type="text" class="w-model" data-w="model" value="${esc(d.model)}" list="modelList" spellcheck="false">
         <datalist id="modelList">${models}</datalist>
         <span class="muted">要计入主额度；发完后插件会核对周窗口是否真的开了</span></div>
-      <span class="lbl">思考强度</span>
-      <div class="field-row" style="margin:0" id="effortBox">${effortControl(d)}</div>
       <span class="lbl">开窗时段</span>
       <div class="field-row" style="margin:0">${flag("hoursAll", "不限时段")}
         <input type="text" class="hm" data-w="hoursFrom" value="${esc(d.hoursFrom)}" placeholder="09:00" ${dis("hoursAll")}> 至
@@ -1046,6 +1274,10 @@
         <input type="number" min="0" step="any" data-w="delayMin" value="${esc(d.delayMin)}" ${dis("noDelay")}> 至
         <input type="number" min="0" step="any" data-w="delayMax" value="${esc(d.delayMax)}" ${dis("noDelay")}> 分钟（随机）
         <span class="muted">${d.noDelay ? "窗口一停止计时，下一次检查（1 分钟内）就开；真实请求没机会先把它打开" : "期间有真实请求开了窗就不再发；落在时段外顺延到下一个时段"}</span></div>
+    </div>
+    <details id="advancedWarmup"><summary>高级开窗设置</summary><div class="wform">
+      <span class="lbl">思考强度</span>
+      <div class="field-row" style="margin:0" id="effortBox">${effortControl(d)}</div>
       <span class="lbl">两次开窗间隔</span>
       <div class="field-row" style="margin:0">${flag("noSpacing", "不间隔")}
         <input type="number" min="0" step="any" data-w="spacingMin" value="${esc(d.spacingMin)}" ${dis("noSpacing")}> 至
@@ -1053,10 +1285,10 @@
         <span class="muted">${d.noSpacing ? "插件每分钟检查一次，一次最多开一个号" : ""}</span></div>
       <span class="lbl">每个号每天最多</span>
       <div class="field-row" style="margin:0"><input type="number" min="1" step="1" data-w="maxPerAccount" value="${esc(d.maxPerAccount)}"> 次
-        <span class="muted">成功、失败都算，手动开窗不算。每次未开窗只自动开一次、失败顺延到第二天，正常最多 1 次；这个上限防止状态来回跳时反复开</span></div>
+        <span class="muted">仅计实际自动尝试；鉴权校验失败和手动开窗不算。每次未开窗只自动开一次、失败顺延到第二天，正常最多 1 次；这个上限防止状态来回跳时反复开</span></div>
       <span class="lbl">提示词</span>
       <div class="muted">每次随机生成“Reply with 数字.”，例如 Reply with 4821.</div>
-    </div>
+    </div></details>
     <div id="wCheck"></div>
     <div class="actions">
       <button type="button" id="wSave" class="primary" disabled>保存并生效</button>
@@ -1064,7 +1296,7 @@
       <button type="button" id="wDefault">参数恢复默认</button>
       <span id="wStatus" class="muted"></span>
     </div>
-    <p class="hint">保存会通过 CPA 管理接口写入 config.yaml（保留注释），CPA 自动重载后生效。手动“立即开窗”不受开关、时段、间隔和每日上限限制。</p>`;
+    <p class="hint">保存使用 CPA v8 配置版本校验，CPA 自动重载后生效。手动“立即开窗”不受开关、时段、间隔和每日上限限制。</p>`;
     scheduleWarmupCheck();
   }
 
@@ -1111,11 +1343,7 @@
     $("wStatus").textContent = "保存中…";
     try {
       const patch = changedKeys(warmupBody(draftNow), last.config.warmup, res.view);
-      const resp = await fetch(configURL, { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(patch) });
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        throw new Error(data.message || data.error || "HTTP " + resp.status);
-      }
+      await writeConfig("warmup",patch);
       $("wStatus").textContent = "已写入配置，等待 CPA 重载…";
       for (let i = 0; i < 30; i++) {
         await sleep(500);
@@ -1133,10 +1361,14 @@
     }
   }
 
-  $("warmupToggle").addEventListener("click", () => {
+  $("warmupToggle").addEventListener("click", async () => {
     const box = $("warmupEditor");
     if (box.hidden) {
       if (!last) return;
+      $("warmupToggle").disabled=true;
+      try { await beginEdit("warmup"); await load(true); }
+      catch (err) {alert(err.message); return;}
+      finally { $("warmupToggle").disabled=false; }
       wdraft = warmupDraftFrom(last.config.warmup || {});
       wsavedNote = "";
       box.hidden = false;
@@ -1184,7 +1416,7 @@
   // account at a time, spaced out; nothing runs unless the button is clicked.
   const probeTargetsURL = prefix + "/v0/management/codex-reorder/probe-targets";
   const probeURL = prefix + "/v0/management/codex-reorder/probe";
-  const apiCallURL = prefix + "/v0/management/api-call";
+  const apiCallURL = prefix + "/v8/management/requests/api-call";
   const SKIP = { fresh: "10 分钟内已有数据", disabled: "已禁用", no_index: "CPA 未给出账号索引" };
   let probing = false;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1264,7 +1496,7 @@
 
   const warmupURL = prefix + "/v0/management/codex-reorder/warmup";
   const batchURL = prefix + "/v0/management/codex-reorder/warmup-batch";
-  const BATCH_STATUS = {queued: "排队中", checking: "复查额度", opening: "开窗中", opened: "已开窗", skipped: "已跳过", failed: "失败"};
+  const BATCH_STATUS = {queued: "排队中", checking: "复查额度", opening: "开窗中", opened: "已开窗", sent:"已发送，待确认", unconfirmed:"未确认", skipped: "已跳过", failed: "失败"};
   let batchSubmitting = false;
   let batchError = "";
 
@@ -1272,14 +1504,20 @@
     $("warmupAll").disabled = !last || !!last.host_error || batchSubmitting || !!batch?.running;
     const status = $("batchStatus");
     const results = $("batchResults");
-    const items = batch?.items || [];
+    const items = (batch?.items || []).map(item => {
+      if (item.status !== "sent") return item;
+      const a=last?.accounts?.find(a=>a.id===item.auth_id);
+      if (a?.warmup_last_result==="confirmed") return {...item,status:"opened",detail:"额度已确认"};
+      if (a?.warmup_last_result==="not_opened") return {...item,status:"unconfirmed",detail:"三分钟内未确认开窗，请查询额度"};
+      return item;
+    });
     status.hidden = !items.length && !batchError;
     results.hidden = !items.length;
-    const count = {opened: 0, skipped: 0, failed: 0};
+    const count = {opened: 0, sent:0, unconfirmed:0, skipped: 0, failed: 0};
     for (const item of items) if (Object.hasOwn(count, item.status)) count[item.status]++;
-    const total = count.opened + count.skipped + count.failed;
+    const total = count.opened + count.sent + count.unconfirmed + count.skipped + count.failed;
     const message = [batchError, items.length ?
-      `批量开窗${batch.running ? `进行中 ${total}/${items.length}` : "完成"} · 已开窗 ${count.opened} · 跳过 ${count.skipped} · 失败 ${count.failed}` : ""].filter(Boolean).join(" · ");
+      `开窗任务${batch.running ? `进行中 ${total}/${items.length}` : "完成"} · 已开窗 ${count.opened} · 待确认 ${count.sent} · 未确认 ${count.unconfirmed} · 跳过 ${count.skipped} · 失败 ${count.failed}` : ""].filter(Boolean).join(" · ");
     if (status.textContent !== message) status.textContent = message;
     const list = items.map(item => `<li>${esc(nameOf(item.auth_id))} · ${esc(BATCH_STATUS[item.status] || item.status)}${item.detail ? " · " + esc(item.detail) : ""}</li>`).join("");
     if ($("batchResultList").innerHTML !== list) $("batchResultList").innerHTML = list;
@@ -1294,7 +1532,7 @@
   $("warmupAll").addEventListener("click", () => {
     const now = new Date(last.now);
     const targets = (last.accounts || []).filter(a => a.in_host && a.auth_index && !a.disabled && !a.unavailable &&
-      !a.exhausted && !a.warmup_forced && String(a.status).toLowerCase() !== "disabled" &&
+      !a.exhausted && !a.draining && !a.warmup_pending && String(a.status).toLowerCase() !== "disabled" &&
       !(new Date(a.next_retry_after) > now) && ["refreshed", "idle"].includes(a.weekly_state));
     $("batchHint").textContent = targets.length ?
       "执行前会逐个复查额度。确认未开窗后会发送一个请求，消耗少量额度，周重置时间也会集中在相近时段。" :
@@ -1330,12 +1568,12 @@
 
   async function openNow(id) {
     const name = nameOf(id);
-    if (!confirm(`向 ${name} 发一个极简请求，让它的周额度开始计时？\n会消耗极少额度；结果会显示在“周额度”一列。`)) return;
+    if (!confirm(`向 ${name} 发一个极简请求，让它的周额度开始计时？\n会消耗极少额度；执行前会先复查额度。`)) return;
     try {
       const resp = await fetch(warmupURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ auth_id: id }) });
       const out = await resp.json().catch(() => ({}));
       $("probeStatus").innerHTML = resp.ok
-        ? `已排队：${esc(name)} 马上开窗，结果几秒后显示在该行（${esc(new Date().toLocaleTimeString())}）`
+        ? `已排队：${esc(name)} 正在复查额度，请查看逐号结果（${esc(new Date().toLocaleTimeString())}）`
         : `<span class="err">${esc(name)} 开窗失败：${esc(out.error || "HTTP " + resp.status)}</span>`;
     } catch (e) {
       $("probeStatus").innerHTML = `<span class="err">${esc(e.message || String(e))}</span>`;
@@ -1406,6 +1644,8 @@
     schedule();
   });
   $("accounts").addEventListener("click", (e) => {
+    const drain = e.target.closest("[data-drain]");
+    if (drain) return void toggleDrain(drain.dataset.drain);
     const probeBtn = e.target.closest("button[data-probe]");
     if (probeBtn) { e.stopPropagation(); runProbe(probeBtn.getAttribute("data-probe")); return; }
     const warmupBtn = e.target.closest("button[data-warmup]");

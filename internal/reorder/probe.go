@@ -33,59 +33,25 @@ func (e *Engine) ApplyProbe(authID string, res ProbeResult, observedAt time.Time
 		observedAt = now
 	}
 	acc := e.ensureAccountLocked(authID)
-	acc.LastProbeAt = observedAt
-	acc.LastProbeError = ""
-	ev := ProbeEvent{At: logTime(now), AuthID: authID}
-
-	switch {
-	case res.Weekly != nil && !res.WeeklyIdle:
-		if acc.Weekly == nil || !res.Weekly.ObservedAt.Before(acc.Weekly.ObservedAt) {
-			if acc.Weekly != nil {
-				e.closeWeeklyLocked(acc, now, res.Weekly.ResetAt.Sub(acc.Weekly.ResetAt) > earlyResetGap)
-			}
-			acc.Weekly = res.Weekly
-			acc.ProvisionalOpenAt = time.Time{}
-			acc.WeeklyIdleAt = time.Time{}
-			if res.Weekly.Active(now) {
-				acc.clearWarmupPlan()
-			}
-		} else {
-			ev.Ignored = append(ev.Ignored, "weekly")
-		}
-	case res.WeeklyIdle:
-		newerWindow := acc.Weekly != nil && acc.Weekly.ObservedAt.After(observedAt)
-		assignedSince := acc.ProvisionalOpenAt.After(observedAt)
-		if newerWindow || assignedSince {
-			ev.Ignored = append(ev.Ignored, "weekly")
-			break
-		}
-		if acc.Weekly != nil {
-			// The stored window has ended, possibly early: report it once.
-			e.closeWeeklyLocked(acc, now, true)
-			acc.Weekly = nil
-		}
-		acc.ProvisionalOpenAt = time.Time{}
-		acc.WeeklyIdleAt = observedAt
+	if !observedAt.Before(acc.LastProbeAt) {
+		acc.LastProbeAt = observedAt
+		acc.LastProbeError = ""
 	}
-	newerShort := acc.Short != nil && acc.Short.ObservedAt.After(observedAt)
-	switch {
-	case res.Short != nil && !res.ShortIdle:
-		if !newerShort {
-			acc.Short = res.Short
-			acc.ShortStatus = ""
-		} else {
-			ev.Ignored = append(ev.Ignored, "short")
+	ev := ProbeEvent{At: logTime(now), AuthID: authID}
+	if res.Weekly != nil || res.WeeklyIdle {
+		if !e.observeWeekly(acc, res.Weekly, res.WeeklyIdle, observedAt, now) {
+			ev.Ignored = append(ev.Ignored, "weekly")
 		}
-	case res.ShortIdle || res.NoShort:
-		if newerShort {
-			ev.Ignored = append(ev.Ignored, "short")
-			break
-		}
-		acc.Short = nil
-		acc.ShortStatus = ShortStateIdle
-		if res.NoShort {
-			acc.ShortStatus = ShortStateNone
-		}
+	}
+	status := ""
+	if res.ShortIdle {
+		status = ShortStateIdle
+	}
+	if res.NoShort {
+		status = ShortStateNone
+	}
+	if (res.Short != nil || status != "") && !acc.observeShort(res.Short, status, observedAt) {
+		ev.Ignored = append(ev.Ignored, "short")
 	}
 	e.dirty = true
 

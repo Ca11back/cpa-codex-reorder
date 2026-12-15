@@ -20,12 +20,14 @@ import (
 
 const (
 	pluginName    = "codex-reorder"
-	pluginVersion = "0.6.11"
+	pluginVersion = "0.7.0"
 	pluginAuthor  = "cpa-codex-reorder"
 	// pluginRepository must be non-empty: CPA rejects plugins without a repository URL.
 	pluginRepository = "https://github.com/Ca11back/cpa-codex-reorder"
 
 	// statePath is the authenticated Management API route serving dashboard data.
+	drainPath   = "/codex-reorder/drain"
+	checkPath   = "/codex-reorder/access-check"
 	statePath   = "/codex-reorder/state"
 	previewPath = "/codex-reorder/preview"
 	// probeTargetsPath lists the accounts the dashboard may query; probePath
@@ -313,6 +315,9 @@ func handlePick(raw []byte) ([]byte, error) {
 		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
 	}
 	res := engine.Pick(in)
+	if res.Rejected {
+		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: true, Reject: true, RejectCode: "auth_unavailable", RejectReason: "Codex Reorder: all eligible accounts paused for new assignments"})
+	}
 	if !res.Handled || res.AuthID == "" {
 		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
 	}
@@ -497,7 +502,8 @@ func managementRegistration() managementRegistrationResponse {
 			Method:      http.MethodPost,
 			Path:        warmupBatchPath,
 			Description: "Check quota and open selected accounts' weekly windows in the background.",
-		}},
+		}, {Method: http.MethodPost, Path: drainPath, Description: "Pause or resume new assignments without breaking existing bindings."},
+			{Method: http.MethodPost, Path: checkPath, Description: "Check the opening key without executing any model request."}},
 		Resources: []resourceRoute{{
 			Path:        dashboardPath,
 			Menu:        "Codex Reorder",
@@ -559,11 +565,41 @@ func handleManagement(raw []byte) ([]byte, error) {
 		}
 		status, resp := recordProbe(req.Body)
 		return jsonResponse(status, resp)
+	case strings.HasSuffix(path, drainPath):
+		if req.Method != http.MethodPost {
+			return jsonResponse(405, nil)
+		}
+		var body struct {
+			ID    string `json:"auth_id"`
+			Drain *bool  `json:"draining"`
+		}
+		if json.Unmarshal(req.Body, &body) != nil || body.Drain == nil || body.ID == "" {
+			return jsonResponse(400, map[string]string{"error": "请指定账号和暂停状态"})
+		}
+		_, known, _, err := hostAccounts()
+		if err != nil || !known[body.ID] {
+			return jsonResponse(400, map[string]string{"error": "请刷新后选择 CPA 中的有效账号"})
+		}
+		engine.SetDraining(body.ID, *body.Drain)
+		if err := engine.SaveState(); err != nil {
+			return jsonResponse(500, map[string]string{"error": "内存已更新，但状态保存失败，请刷新核对"})
+		}
+		return jsonResponse(200, map[string]bool{"draining": *body.Drain})
+	case strings.HasSuffix(path, checkPath):
+		if req.Method != http.MethodPost {
+			return jsonResponse(405, nil)
+		}
+		cfg := engine.Config()
+		_, err := checkAccess(cfg)
+		if err != nil {
+			return jsonResponse(400, map[string]string{"error": err.Error()})
+		}
+		return jsonResponse(200, map[string]bool{"configured": cfg.WarmupAPIKeyFile != ""})
 	case strings.HasSuffix(path, warmupPath):
 		if !strings.EqualFold(req.Method, http.MethodPost) {
 			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "use POST"})
 		}
-		status, resp := queueWarmup(req.Body)
+		status, resp := queueWarmup(req.Body, req.Headers)
 		return jsonResponse(status, resp)
 	case strings.HasSuffix(path, warmupBatchPath):
 		if !strings.EqualFold(req.Method, http.MethodPost) {
@@ -628,6 +664,7 @@ type stateAccount struct {
 }
 
 type stateResponse struct {
+	Activity     reorder.Activity      `json:"activity"`
 	HistoryReset bool                  `json:"history_reset,omitempty"`
 	HistorySize  int                   `json:"history_size,omitempty"`
 	Plugin       string                `json:"plugin"`
@@ -692,6 +729,7 @@ func buildState(query url.Values) stateResponse {
 	resp.NextBy = snap.NextBy
 	resp.Sessions = snap.Sessions
 	resp.Warmup = snap.Warmup
+	resp.Activity = snap.Activity
 	// The dashboard shows the latest decisions only; sending all of them every
 	// refresh would multiply the response size.
 	if query.Get("view") == "dashboard" {

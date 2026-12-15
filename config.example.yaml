@@ -1,3 +1,4 @@
+# Requires CPA >= v8.0.44. Built-in management calls use v8 only.
 # Merge into CPA's config.yaml. Only the plugin-related parts are shown.
 
 plugins:
@@ -54,8 +55,8 @@ plugins:
       # written to CPA's log, e.g. 15m. off (the default) writes none; pick,
       # window_end, image_usage and the other event lines are written anyway.
       stats_interval: "off"
-      # Automatic weekly window opening: an account whose weekly window is not
-      # running gets one minimal request at a random time inside warmup_hours.
+      # Automatic opening only for a known reset or confirmed idle window.
+      # For unknown accounts, query quota first or wait for real traffic.
       # true sends real requests. All settings can also be changed on the
       # dashboard ("开窗设置").
       warmup_enabled: false
@@ -71,6 +72,7 @@ plugins:
       warmup_management_port: 8317
       # With Key Model Access policies, register a dedicated CPA key and allow
       # only warmup_model. Store the key in a private file readable by CPA.
+      # Keep it registered in CPA. A failed check pauses openings for all accounts.
       # warmup_api_key_file: "/etc/cliproxyapi/codex-reorder-warmup.key"
 
 routing:

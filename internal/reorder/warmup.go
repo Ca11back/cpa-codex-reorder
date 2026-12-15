@@ -15,6 +15,7 @@ const EventWarmup = "warmup"
 
 // Warmup results stored per account and logged.
 const (
+	WarmupConfirmed = "confirmed"
 	WarmupSent      = "sent"       // request answered 2xx
 	WarmupFailed    = "failed"     // request failed; planned again for the next day
 	WarmupNotOpened = "not_opened" // sent, but no running weekly window showed up afterwards
@@ -34,6 +35,7 @@ const (
 var ErrWindowRunning = errors.New("weekly window is already running")
 
 var ErrWarmupBusy = errors.New("window opening is queued, running or awaiting verification")
+var ErrDraining = errors.New("账号已暂停新分配")
 var ErrWarmupExhausted = errors.New("account quota is exhausted")
 var ErrWarmupUnconfirmed = errors.New("the latest quota check did not confirm an idle weekly window")
 
@@ -70,10 +72,55 @@ type WarmupEvent struct {
 	AccountToday int `json:"account_today,omitempty"`
 }
 
-// WarmupStatus is the engine-wide part shown on the dashboard.
+// AccessStatus contains no credentials. A shared preflight failure blocks all attempts.
+type AccessStatus struct {
+	CheckedAt time.Time `json:"checked_at"`
+	Error     string    `json:"error,omitempty"`
+	RetryAt   time.Time `json:"retry_at"`
+}
+
+func (e *Engine) RecordAccess(cfg Config, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cfg.WarmupAPIKeyFile != e.cfg.WarmupAPIKeyFile || cfg.WarmupManagementPort != e.cfg.WarmupManagementPort || cfg.Warmup.Model != e.cfg.Warmup.Model {
+		return
+	}
+	now := e.now()
+	e.access = AccessStatus{CheckedAt: now}
+	if err != nil {
+		e.access.Error = err.Error()
+		e.access.RetryAt = now.Add(15 * time.Minute)
+		e.emitLocked(EventWarmup, map[string]any{"at": logTime(now), "result": "access_blocked", "error": err.Error(), "retry_at": logTime(e.access.RetryAt)})
+	}
+}
+
+func (e *Engine) AccessBlocked() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.now().Before(e.access.RetryAt) {
+		return e.access.Error
+	}
+	return ""
+}
+
+func (e *Engine) verifyWarmupLocked(a *account, now time.Time) {
+	if a.WarmupLastResult == WarmupSent && now.Sub(a.WarmupLastAt) >= warmupVerifyAfter {
+		if a.Weekly.Active(now) && !a.Weekly.ObservedAt.Before(a.WarmupLastAt) && a.Weekly.ObservedAt.Sub(a.WarmupLastAt) <= warmupVerifyAfter {
+			a.WarmupLastResult = WarmupConfirmed
+			e.dirty = true
+			return
+		}
+		a.WarmupLastResult = WarmupNotOpened
+		e.dirty = true
+		e.emitLocked(EventWarmup, WarmupEvent{At: logTime(now), AuthID: a.ID, Result: WarmupNotOpened, Period: logTime(a.WarmupFor), TodayCount: e.warmup.Count})
+	}
+}
+
 type WarmupStatus struct {
-	Today  int       `json:"today"`
-	NextAt time.Time `json:"next_at,omitempty"`
+	Access        AccessStatus `json:"access"`
+	KeyConfigured bool         `json:"key_configured"`
+	Today         int          `json:"today"`
+	NextAt        time.Time    `json:"next_at,omitempty"`
 }
 
 type warmupPersist struct {
@@ -114,8 +161,7 @@ func (e *Engine) unopenedSince(acc *account, now time.Time) (time.Time, bool) {
 		return acc.Weekly.ResetAt, true
 	case WeeklyIdle:
 		return acc.WeeklyIdleAt, true
-	case WeeklyUnknown:
-		return now, true
+
 	}
 	return time.Time{}, false
 }
@@ -191,89 +237,62 @@ func (e *Engine) planWarmupLocked(t time.Time) time.Time {
 	return nextWarmupStart(w, t).Add(e.randBetween(0, late-time.Second))
 }
 
-// WarmupTick updates every account's plan and returns at most one request to
-// send now. allowed lists the accounts CPA would currently use (enabled, not
-// cooling). Manual requests come first and ignore hours, spacing and the daily
-// limit.
+// WarmupTick claims one automatic job. All manual requests must first
+// establish a fresh idle observation via StartVerifiedWarmup.
 func (e *Engine) WarmupTick(allowed map[string]bool) *WarmupJob {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.now()
 	w := e.cfg.Warmup
-	auto := w.Enabled && !e.cfg.warmupBlockedByOrder()
 	day := warmupDay(w, now)
 	if day != e.warmup.Day {
 		e.warmup.Day, e.warmup.Count = day, 0
 		e.dirty = true
 	}
-	for id := range allowed {
-		e.ensureAccountLocked(id)
-	}
-
-	var forced, due *account
-	for id, acc := range e.accounts {
-		if !allowed[id] {
+	var due *account
+	for id, a := range e.accounts {
+		e.verifyWarmupLocked(a, now)
+		if !allowed[id] || a.Draining || !w.Enabled || e.cfg.warmupBlockedByOrder() {
 			continue
 		}
-		since, unopened := e.unopenedSince(acc, now)
-		if !unopened || acc.exhausted(now) {
-			if !acc.WarmupFor.IsZero() || acc.WarmupForced {
-				acc.clearWarmupPlan()
-				e.dirty = true
-			}
+		since, idle := e.unopenedSince(a, now)
+		if !idle || a.exhausted(now) {
 			continue
 		}
-		if acc.WarmupFor.IsZero() {
-			acc.WarmupFor, acc.WarmupPlanAt, acc.WarmupDoneFor = since, time.Time{}, time.Time{}
+		if a.WarmupFor.IsZero() {
+			a.WarmupFor = since
 			e.dirty = true
 		}
-		done := acc.WarmupDoneFor.Equal(acc.WarmupFor)
-		if auto && !done && acc.WarmupPlanAt.IsZero() {
-			acc.WarmupPlanAt = e.planWarmupLocked(acc.WarmupFor.Add(e.randBetween(w.DelayMin, w.DelayMax)))
-			e.dirty = true
-		}
-		if done && acc.WarmupLastResult == WarmupSent && now.Sub(acc.WarmupLastAt) >= warmupVerifyAfter {
-			acc.WarmupLastResult = WarmupNotOpened
-			e.dirty = true
-			e.emitLocked(EventWarmup, WarmupEvent{At: logTime(now), AuthID: id, Result: WarmupNotOpened, Period: logTime(acc.WarmupFor), TodayCount: e.warmup.Count})
-		}
-		if _, busy := e.pendingWarmup[id]; busy {
+		if a.WarmupDoneFor.Equal(a.WarmupFor) || e.pendingWarmup[id] != "" {
 			continue
 		}
-		switch {
-		case acc.WarmupForced:
-			if forced == nil {
-				forced = acc
-			}
-		case auto && !done && !acc.WarmupPlanAt.After(now) && acc.warmupToday(day) < w.MaxPerAccountPerDay:
-			if due == nil || acc.WarmupPlanAt.Before(due.WarmupPlanAt) || (acc.WarmupPlanAt.Equal(due.WarmupPlanAt) && id < due.ID) {
-				due = acc
-			}
-		}
-	}
-
-	acc, manual := forced, true
-	if acc == nil {
-		manual = false
-		if due == nil || now.Before(e.warmup.NextAt) {
-			return nil
-		}
-		if !inWarmupHours(w, now) {
-			// The plan passed while outside the hours (e.g. CPA was down): move it.
-			due.WarmupPlanAt = e.planWarmupLocked(now)
+		if a.WarmupPlanAt.IsZero() {
+			a.WarmupPlanAt = e.planWarmupLocked(a.WarmupFor.Add(e.randBetween(w.DelayMin, w.DelayMax)))
 			e.dirty = true
-			return nil
 		}
-		acc = due
+		if a.WarmupPlanAt.After(now) || a.warmupToday(day) >= w.MaxPerAccountPerDay {
+			continue
+		}
+		if due == nil || a.WarmupPlanAt.Before(due.WarmupPlanAt) || (a.WarmupPlanAt.Equal(due.WarmupPlanAt) && id < due.ID) {
+			due = a
+		}
 	}
-	return e.startWarmupLocked(acc, manual, now)
+	if due == nil || now.Before(e.warmup.NextAt) || now.Before(e.access.RetryAt) {
+		return nil
+	}
+	if !inWarmupHours(w, now) {
+		due.WarmupPlanAt = e.planWarmupLocked(now)
+		e.dirty = true
+		return nil
+	}
+	return e.startWarmupLocked(due, false, now)
 }
 
 func (e *Engine) startWarmupLocked(acc *account, manual bool, now time.Time) *WarmupJob {
 	w := e.cfg.Warmup
 	prompt := WarmupPrompt(warmupPromptMin + int(e.randN(warmupPromptMax-warmupPromptMin+1)))
 	job := &WarmupJob{AuthID: acc.ID, JobToken: cryptorand.Text(), Model: w.Model, ReasoningEffort: w.ReasoningEffort, Prompt: prompt, Manual: manual, PlanAt: acc.WarmupPlanAt, Period: acc.WarmupFor, claimedAt: now}
-	acc.WarmupForced = false
+
 	e.dirty = true
 	if e.pendingWarmup == nil {
 		e.pendingWarmup = make(map[string]string)
@@ -291,7 +310,8 @@ func (e *Engine) ReadyWarmup(job *WarmupJob, stopped bool) bool {
 	}
 	now := e.now()
 	acc := e.accounts[job.AuthID]
-	if !stopped && acc != nil && !acc.lastChatPickAt.After(job.claimedAt) {
+	if !stopped && acc != nil && !acc.Draining && !acc.lastChatPickAt.After(job.claimedAt) && e.cfg.Warmup.Model == job.Model &&
+		(job.Manual || (e.cfg.Warmup.Enabled && !e.cfg.warmupBlockedByOrder() && !now.Before(e.access.RetryAt))) {
 		if _, unopened := e.unopenedSince(acc, now); unopened && !acc.exhausted(now) {
 			return true
 		}
@@ -319,7 +339,10 @@ func (e *Engine) checkBatchWarmupLocked(acc *account, now time.Time) error {
 	if entry.Exhausted {
 		return ErrWarmupExhausted
 	}
-	if acc.WarmupForced || e.pendingWarmup[acc.ID] != "" ||
+	if acc.Draining {
+		return ErrDraining
+	}
+	if e.pendingWarmup[acc.ID] != "" ||
 		(acc.WarmupLastResult == WarmupSent && now.Sub(acc.WarmupLastAt) < warmupVerifyAfter) {
 		return ErrWarmupBusy
 	}
@@ -371,6 +394,9 @@ func (e *Engine) FinishWarmup(job *WarmupJob, status int, errMsg string) {
 	ok := errMsg == "" && status >= 200 && status < 300
 	if ok {
 		acc.WarmupLastResult, acc.WarmupLastError = WarmupSent, ""
+		if acc.Weekly.Active(now) {
+			acc.WarmupLastResult = WarmupConfirmed
+		}
 		if acc.WarmupFor.Equal(job.Period) {
 			acc.WarmupDoneFor = job.Period
 		}
@@ -402,39 +428,10 @@ func (e *Engine) FinishWarmup(job *WarmupJob, status int, errMsg string) {
 		AccountToday: acc.warmupToday(warmupDay(e.cfg.Warmup, now))})
 }
 
-// ForceWarmup queues a manual window opening for the account (sent by the next
-// WarmupTick, regardless of hours, spacing and the daily limit).
-func (e *Engine) ForceWarmup(authID string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	now := e.now()
-	acc := e.ensureAccountLocked(authID)
-	if _, unopened := e.unopenedSince(acc, now); !unopened {
-		return ErrWindowRunning
-	}
-	if acc.WarmupForced || e.pendingWarmup[authID] != "" {
-		return ErrWarmupBusy
-	}
-	acc.WarmupForced = true
-	e.dirty = true
-	return nil
-}
-
-// WarmupWanted reports whether WarmupTick has anything to do (automatic opening
-// enabled or a manual request queued), so the plugin can skip reading CPA's
-// credential list otherwise.
 func (e *Engine) WarmupWanted() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.cfg.Warmup.Enabled {
-		return true
-	}
-	for _, acc := range e.accounts {
-		if acc.WarmupForced {
-			return true
-		}
-	}
-	return false
+	return e.cfg.Warmup.Enabled && !e.cfg.warmupBlockedByOrder() && !e.now().Before(e.access.RetryAt)
 }
 
 // isWarmupPickLocked matches the private token of the request in flight for id.

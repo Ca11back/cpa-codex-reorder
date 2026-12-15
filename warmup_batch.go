@@ -21,6 +21,7 @@ const (
 	batchQueued     = "queued"
 	batchChecking   = "checking"
 	batchOpening    = "opening"
+	batchSent       = "sent"
 	batchOpened     = "opened"
 	batchSkipped    = "skipped"
 	batchFailed     = "failed"
@@ -149,6 +150,7 @@ func runWarmupBatch(stop chan struct{}) {
 	cfg := engine.Config()
 	base := warmupLoopbackURL(cfg.WarmupManagementPort)
 	if err := checkWarmupLoopback(base); err != nil {
+		engine.RecordAccess(cfg, err)
 		for i := range items {
 			batchSetResult(i, batchSkipped, err.Error())
 		}
@@ -188,7 +190,11 @@ func openBatchAccount(stop chan struct{}, id, base, quotaURL string, headers htt
 		return batchSkipped, batchSkipReason(err)
 	}
 	cfg := engine.Config()
+	if why := engine.AccessBlocked(); why != "" {
+		return batchSkipped, why
+	}
 	caller, err := authorizeWarmup(base, cfg.WarmupAPIKeyFile, cfg.Warmup.Model)
+	engine.RecordAccess(cfg, err)
 	if err != nil {
 		return batchSkipped, err.Error()
 	}
@@ -218,8 +224,7 @@ func openBatchAccount(stop chan struct{}, id, base, quotaURL string, headers htt
 		return batchSkipped, batchSkipReason(err)
 	}
 	opening()
-	status, message := sendWarmup(job, caller)
-	engine.FinishWarmup(job, status, message)
+	status, message := executeOpening(stop, job, cfg, caller)
 	if status < 200 || status >= 300 || message != "" {
 		return batchFailed, message
 	}
@@ -228,22 +233,24 @@ func openBatchAccount(stop chan struct{}, id, base, quotaURL string, headers htt
 	}
 	select {
 	case <-stop:
-		return batchFailed, "请求已发送，插件停止后未复查开窗结果"
+		return batchSent, "请求已发送，插件停止后未复查开窗结果"
 	default:
 	}
 	usage, observedAt, err = probeBatchAccount(base, quotaURL, entry.AuthIndex, headers)
 	if err != nil {
-		return batchFailed, "请求已发送，开窗结果未确认：" + err.Error()
+		return batchSent, "请求已发送，开窗结果未确认：" + err.Error()
 	}
 	view = engine.ApplyProbe(id, usage, observedAt)
 	if view.WeeklyState == reorder.WeeklyOpen {
 		return batchOpened, ""
 	}
-	return batchFailed, "请求已发送，额度查询未确认周窗口开启"
+	return batchSent, "请求已发送，额度查询未确认周窗口开启"
 }
 
 func batchSkipReason(err error) string {
 	switch {
+	case errors.Is(err, reorder.ErrDraining):
+		return err.Error()
 	case errors.Is(err, reorder.ErrWindowRunning):
 		return "周窗口已在计时或已有请求在开窗"
 	case errors.Is(err, reorder.ErrWarmupBusy):
@@ -270,7 +277,7 @@ func probeBatchAccount(base, quotaURL, authIndex string, headers http.Header) (r
 	if err != nil {
 		return empty, time.Time{}, err
 	}
-	req, err := http.NewRequest(http.MethodPost, base+"/v0/management/api-call", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, base+"/v8/management/requests/api-call", bytes.NewReader(body))
 	if err != nil {
 		return empty, time.Time{}, err
 	}

@@ -188,7 +188,7 @@ func main() {
 	status, _ = do(http.MethodPost, cpaURL+"/v0/management/codex-reorder/preview", mgmtKey, `{"order":["bogus"]}`)
 	check(status == http.StatusBadRequest, "preview rejects an unknown field (HTTP %d)", status)
 
-	status, body = do(http.MethodPatch, cpaURL+"/v0/management/plugins/codex-reorder/config", mgmtKey,
+	status, body = do(http.MethodPatch, cpaURL+"/v8/management/config/plugins/configs/codex-reorder", mgmtKey,
 		`{"order":["sessions","unopened_last","reset"],"urgency_minutes_per_percent":2,"plan_multipliers":{}}`)
 	check(status == http.StatusOK, "CPA accepts the plugin config patch (HTTP %d %s)", status, body)
 	applied := false
@@ -272,7 +272,7 @@ func main() {
 	// 11. With manage_api_keys off (the default), config API keys are left to CPA:
 	// requests are still served, by CPA's own session affinity, and the plugin
 	// records nothing for them.
-	status, body = do(http.MethodPatch, cpaURL+"/v0/management/plugins/codex-reorder/config", mgmtKey, `{"manage_api_keys":false}`)
+	status, body = do(http.MethodPatch, cpaURL+"/v8/management/config/plugins/configs/codex-reorder", mgmtKey, `{"manage_api_keys":false}`)
 	keysOff := false
 	for deadline := time.Now().Add(15 * time.Second); status == http.StatusOK && time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
 		if !state(cpaURL).Config.ManageAPIKeys {
@@ -307,6 +307,9 @@ func main() {
 	// opens it again with one minimal request through CPA, without a binding.
 	warmOK, warmDetail := runWarmupCheck(cpaURL, runAbs, mock)
 	check(warmOK, "automatic window opening reopens an ended weekly window through CPA (%s)", warmDetail)
+
+	check(checkConfigV8(cpaURL), "v8 ETags reject a stale PATCH; removing a multiplier preserves unrelated plugin fields")
+	check(checkDrain(cpaURL), "drain endpoint excludes an account from preview and resumes it")
 
 	if *parallel {
 		err := checkParallelTraffic(cpaURL, mock)
@@ -766,6 +769,7 @@ type window struct {
 
 type stateDoc struct {
 	Accounts []struct {
+		Draining    bool    `json:"draining"`
 		ID          string  `json:"id"`
 		Email       string  `json:"email"`
 		Order       int     `json:"order"`
@@ -791,6 +795,71 @@ func state(base string) stateDoc {
 	var st stateDoc
 	must(json.Unmarshal([]byte(get(base+"/v0/management/codex-reorder/state", mgmtKey)), &st))
 	return st
+}
+
+func checkDrain(base string) bool {
+	for _, a := range state(base).Accounts {
+		if a.Email != "probe@example.com" {
+			continue
+		}
+		for _, paused := range []bool{true, false} {
+			body, _ := json.Marshal(map[string]any{"auth_id": a.ID, "draining": paused})
+			code, _ := do(http.MethodPost, base+"/v0/management/codex-reorder/drain", mgmtKey, string(body))
+			if code != 200 {
+				return false
+			}
+			found := false
+			for _, row := range state(base).Accounts {
+				if row.ID == a.ID && row.Draining == paused && (!paused || row.Order == 0) {
+					found = true
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func checkConfigV8(base string) bool {
+	const path = "/v8/management/config/plugins/configs/codex-reorder"
+	send := func(method, tag, body string) (int, string, []byte) {
+		req, err := http.NewRequest(method, base+path, strings.NewReader(body))
+		must(err)
+		req.Header.Set("Authorization", "Bearer "+mgmtKey)
+		req.Header.Set("Content-Type", "application/json")
+		if tag != "" {
+			req.Header.Set("If-Match", tag)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		must(err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		must(err)
+		return resp.StatusCode, resp.Header.Get("ETag"), raw
+	}
+	status, tag, raw := send("GET", "", "")
+	if status != 200 || tag == "" {
+		return false
+	}
+	var initial map[string]any
+	must(json.Unmarshal(raw, &initial))
+	status, next, _ := send("PATCH", tag, `{"plan_multipliers":{"test.json":10}}`)
+	if status != 200 || next == tag || next == "" {
+		return false
+	}
+	status, _, _ = send("PATCH", tag, `{"warmup_enabled":false}`)
+	if status != 412 {
+		return false
+	}
+	status, _, _ = send("PUT", next, string(raw))
+	if status != 200 {
+		return false
+	}
+	status, _, after := send("GET", "", "")
+	return status == 200 && string(raw) == string(after) && initial["state_path"] != nil
 }
 
 // do sends a management request and returns the status and body.
@@ -883,7 +952,7 @@ func runProbeCheck(cpaURL, runAbs string, mock *mockUpstream) (bool, string) {
 	call, _ := json.Marshal(map[string]any{"auth_index": t.AuthIndex, "method": "GET", "url": plan.URL, "header": map[string]string{
 		"Authorization": "Bearer $TOKEN$", "Chatgpt-Account-Id": t.AccountID, "User-Agent": plan.UserAgent, "Content-Type": "application/json",
 	}})
-	status, apiRaw := do(http.MethodPost, cpaURL+"/v0/management/api-call", mgmtKey, string(call))
+	status, apiRaw := do(http.MethodPost, cpaURL+"/v8/management/requests/api-call", mgmtKey, string(call))
 	var api struct {
 		StatusCode int    `json:"status_code"`
 		Body       string `json:"body"`
@@ -973,7 +1042,7 @@ func runWarmupCheck(cpaURL, runAbs string, mock *mockUpstream) (bool, string) {
 	mock.warmupGate = gate
 	mock.mu.Unlock()
 
-	status, body := do(http.MethodPatch, cpaURL+"/v0/management/plugins/codex-reorder/config", mgmtKey,
+	status, body := do(http.MethodPatch, cpaURL+"/v8/management/config/plugins/configs/codex-reorder", mgmtKey,
 		`{"order":["priority","sessions","unopened_first","urgency"],"manage_api_keys":true,"warmup_enabled":true,"warmup_model":"`+model+`","warmup_reasoning_effort":"low",`+
 			`"warmup_hours":"00:00-24:00","warmup_delay":"1s","warmup_spacing":"0s","warmup_check_interval":"1s"}`)
 	if status != http.StatusOK {

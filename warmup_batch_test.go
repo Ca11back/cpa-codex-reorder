@@ -55,7 +55,7 @@ func TestBatchWarmupRechecksBeforeSending(t *testing.T) {
 			}
 			var checks atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v0/management/api-call" || r.Header.Get("X-Management-Key") != "test-only" {
+				if r.URL.Path != "/v8/management/requests/api-call" || r.Header.Get("X-Management-Key") != "test-only" {
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}

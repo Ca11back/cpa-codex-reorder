@@ -8,8 +8,9 @@ import (
 
 // Snapshot is the dashboard view of the engine state.
 type Snapshot struct {
-	Now    time.Time  `json:"now"`
-	Config ConfigView `json:"config"`
+	Activity Activity   `json:"activity"`
+	Now      time.Time  `json:"now"`
+	Config   ConfigView `json:"config"`
 	// NextReason explains why the first account of the preview would get the next new session.
 	NextReason string        `json:"next_reason,omitempty"`
 	NextBy     string        `json:"next_decided_by,omitempty"`
@@ -35,7 +36,10 @@ type ConfigView struct {
 
 // AccountView describes one Codex account.
 type AccountView struct {
-	ID string `json:"id"`
+	WeeklyIdleAt time.Time        `json:"weekly_idle_at,omitempty"`
+	Draining     bool             `json:"draining,omitempty"`
+	History      []WindowEndEvent `json:"window_history,omitempty"`
+	ID           string           `json:"id"`
 	// Order is the position in the next new-session ranking (1 = next pick); 0 when not offered.
 	Order          int     `json:"order"`
 	Priority       int     `json:"priority"`
@@ -62,7 +66,7 @@ type AccountView struct {
 	// Automatic weekly window opening for this account.
 	WarmupPlanAt     time.Time `json:"warmup_plan_at,omitempty"`
 	WarmupDone       bool      `json:"warmup_done,omitempty"`
-	WarmupForced     bool      `json:"warmup_forced,omitempty"`
+	WarmupPending    bool      `json:"warmup_pending,omitempty"`
 	WarmupLastAt     time.Time `json:"warmup_last_at,omitempty"`
 	WarmupLastResult string    `json:"warmup_last_result,omitempty"`
 	WarmupLastError  string    `json:"warmup_last_error,omitempty"`
@@ -132,7 +136,7 @@ func (e *Engine) Snapshot(offered []Candidate, hostKnown map[string]bool) Snapsh
 		nextReason, nextBy = rankingReason(ranking, by), by
 	}
 
-	snap := Snapshot{
+	snap := Snapshot{Activity: e.summaryLocked(now),
 		Now:        now,
 		NextReason: nextReason,
 		NextBy:     nextBy,
@@ -174,7 +178,7 @@ func (e *Engine) Snapshot(offered []Candidate, hostKnown map[string]bool) Snapsh
 	sort.Slice(snap.Sessions, func(i, j int) bool {
 		return snap.Sessions[i].BoundAt.Before(snap.Sessions[j].BoundAt)
 	})
-	snap.Warmup = WarmupStatus{Today: e.warmup.Count, NextAt: e.warmup.NextAt}
+	snap.Warmup = WarmupStatus{Access: e.access, KeyConfigured: e.cfg.WarmupAPIKeyFile != "", Today: e.warmup.Count, NextAt: e.warmup.NextAt}
 	if snap.Warmup.Today > 0 && e.warmup.Day != now.In(e.cfg.Warmup.Location).Format("2006-01-02") {
 		snap.Warmup.Today = 0
 	}
@@ -203,7 +207,10 @@ func (e *Engine) accountViewLocked(acc *account, entry RankEntry, loads map[stri
 		ShortState:        shortState(acc, e.now()),
 		WarmupPlanAt:      acc.WarmupPlanAt,
 		WarmupDone:        !acc.WarmupFor.IsZero() && acc.WarmupDoneFor.Equal(acc.WarmupFor),
-		WarmupForced:      acc.WarmupForced,
+		WarmupPending:     e.pendingWarmup[acc.ID] != "",
+		WeeklyIdleAt:      acc.WeeklyIdleAt,
+		Draining:          acc.Draining,
+		History:           append([]WindowEndEvent(nil), acc.History...),
 		WarmupLastAt:      acc.WarmupLastAt,
 		WarmupLastResult:  acc.WarmupLastResult,
 		WarmupLastError:   acc.WarmupLastError,
@@ -262,7 +269,7 @@ func (e *Engine) previewIDsLocked(offered []Candidate, hostKnown map[string]bool
 		}
 	}
 	sort.Strings(recent)
-	return append(ids, recent...)
+	return withoutDrained(append(ids, recent...), e.accounts)
 }
 
 // RankingView is one complete ordering of the preview accounts.

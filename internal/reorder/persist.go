@@ -17,8 +17,9 @@ const stateVersion = 1
 var ErrNotOwner = errors.New("state file is owned by a newer plugin instance")
 
 type persistedState struct {
-	Version int       `json:"version"`
-	SavedAt time.Time `json:"saved_at"`
+	Metrics []Activity `json:"activity,omitempty"`
+	Version int        `json:"version"`
+	SavedAt time.Time  `json:"saved_at"`
 	// Claim is when the instance that wrote the file was (re)registered.
 	Claim     time.Time  `json:"claim,omitempty"`
 	Sessions  []*session `json:"sessions"`
@@ -84,6 +85,7 @@ func (e *Engine) LoadState() error {
 	if len(st.Decisions) > maxDecisions {
 		st.Decisions = st.Decisions[len(st.Decisions)-maxDecisions:]
 	}
+	e.metrics = st.Metrics
 	if st.Warmup != nil {
 		e.warmup = *st.Warmup
 	}
@@ -119,12 +121,14 @@ func (e *Engine) SaveState() error {
 	e.housekeepingLocked(now, false)
 	claim := e.claim
 	st := persistedState{Version: stateVersion, SavedAt: now.UTC(), Claim: claim}
+	st.Metrics = e.copyActivityLocked()
 	for _, s := range e.sessions {
 		c := *s
 		st.Sessions = append(st.Sessions, &c)
 	}
 	for _, acc := range e.accounts {
 		c := *acc
+		c.History = append([]WindowEndEvent(nil), acc.History...)
 		c.Weekly = copyWindow(acc.Weekly)
 		c.Short = copyWindow(acc.Short)
 		st.Accounts = append(st.Accounts, &c)

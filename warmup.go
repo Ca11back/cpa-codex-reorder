@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -22,8 +21,6 @@ const (
 	warmupPath = "/codex-reorder/warmup"
 	// warmupFirstCheck is the delay of the first check after the workers start.
 	warmupFirstCheck = 15 * time.Second
-	// warmupMaxManualBatch bounds how many queued manual openings one check sends.
-	warmupMaxManualBatch = 20
 	// apiKeyCandidateWindow: with manage_api_keys, config API keys CPA offered
 	// within this window can be opened too (they are not in host.auth.list).
 	apiKeyCandidateWindow = 24 * time.Hour
@@ -57,45 +54,46 @@ func warmupLoop(stop chan struct{}) {
 	}
 }
 
-// runWarmup sends at most one automatic opening and any queued manual ones.
+// Preflight errors are global, not model attempts. Keep the original
+// due date and release the claim instead of spending an account's budget.
+func checkAccess(cfg reorder.Config) (warmupCaller, error) {
+	caller, err := authorizeWarmup(warmupLoopbackURL(cfg.WarmupManagementPort), cfg.WarmupAPIKeyFile, cfg.Warmup.Model)
+	engine.RecordAccess(cfg, err)
+	return caller, err
+}
+
 func runWarmup(stop chan struct{}) {
-	for i := 0; i < warmupMaxManualBatch; i++ {
-		if !engine.WarmupWanted() {
-			return
-		}
-		allowed := warmupAllowed()
-		if len(allowed) == 0 {
-			return
-		}
-		job := engine.WarmupTick(allowed)
-		if job == nil {
-			return
-		}
-		cfg := engine.Config()
-		caller, err := authorizeWarmup(warmupLoopbackURL(cfg.WarmupManagementPort), cfg.WarmupAPIKeyFile, job.Model)
-		select {
-		case <-stop:
-			engine.ReadyWarmup(job, true)
-			return
-		default:
-		}
-		if engine.ReadyWarmup(job, false) {
-			if err != nil {
-				engine.FinishWarmup(job, 0, err.Error())
-			} else {
-				status, message := sendWarmup(job, caller)
-				engine.FinishWarmup(job, status, message)
-			}
-		}
-		if !job.Manual {
-			return
-		}
-		select {
-		case <-stop:
-			return
-		default:
-		}
+	if !engine.WarmupWanted() {
+		return
 	}
+	job := engine.WarmupTick(warmupAllowed())
+	if job == nil {
+		return
+	}
+	cfg := engine.Config()
+	caller, err := checkAccess(cfg)
+	if err != nil {
+		engine.ReadyWarmup(job, true)
+		return
+	}
+	executeOpening(stop, job, cfg, caller)
+}
+
+// executeOpening is the single dispatch point for manual and automatic work.
+func executeOpening(stop chan struct{}, job *reorder.WarmupJob, cfg reorder.Config, caller warmupCaller) (int, string) {
+	current := engine.Config()
+	cancel := current.WarmupAPIKeyFile != cfg.WarmupAPIKeyFile || current.WarmupManagementPort != cfg.WarmupManagementPort || current.Warmup.Model != cfg.Warmup.Model
+	select {
+	case <-stop:
+		cancel = true
+	default:
+	}
+	if !engine.ReadyWarmup(job, cancel) {
+		return 0, "状态或配置已变化，未发送"
+	}
+	status, message := sendWarmup(job, caller)
+	engine.FinishWarmup(job, status, message)
+	return status, message
 }
 
 // warmupAllowed lists the accounts CPA would currently use: Codex account
@@ -178,26 +176,19 @@ type warmupRequest struct {
 	AuthID string `json:"auth_id"`
 }
 
-// queueWarmup handles the dashboard's "open now" button: it queues a manual
-// opening for one account and wakes the worker.
-func queueWarmup(raw []byte) (int, map[string]any) {
+// The single-account endpoint is an adapter, not a second execution path.
+func queueWarmup(raw []byte, headers http.Header) (int, map[string]any) {
 	var req warmupRequest
-	if err := json.Unmarshal(raw, &req); err != nil || strings.TrimSpace(req.AuthID) == "" {
-		return http.StatusBadRequest, map[string]any{"error": "auth_id is required"}
+	if json.Unmarshal(raw, &req) != nil || strings.TrimSpace(req.AuthID) == "" {
+		return 400, map[string]any{"error": "auth_id is required"}
 	}
 	id := strings.TrimSpace(req.AuthID)
-	if !warmupAllowed()[id] {
-		return http.StatusBadRequest, map[string]any{"error": "not an enabled Codex account credential known to CPA"}
+	if _, ok, err := availableBatchAccount(id); err != nil || !ok {
+		return 400, map[string]any{"error": "账号当前不可用"}
 	}
-	if err := engine.ForceWarmup(id); err != nil {
-		if errors.Is(err, reorder.ErrWindowRunning) {
-			return http.StatusConflict, map[string]any{"error": "周额度窗口已在计时，无需开窗"}
-		}
-		if errors.Is(err, reorder.ErrWarmupBusy) {
-			return http.StatusConflict, map[string]any{"error": batchSkipReason(err)}
-		}
-		return http.StatusInternalServerError, map[string]any{"error": err.Error()}
+	if err := engine.CheckBatchWarmup(id); err != nil {
+		return 409, map[string]any{"error": batchSkipReason(err)}
 	}
-	wakeWarmup()
-	return http.StatusAccepted, map[string]any{"queued": true}
+	body, _ := json.Marshal(map[string][]string{"auth_ids": {id}})
+	return queueWarmupBatch(body, headers)
 }

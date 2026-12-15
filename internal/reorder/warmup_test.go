@@ -77,7 +77,7 @@ func TestWarmupOpensRefreshedWindowAfterDelay(t *testing.T) {
 	if st != nil && (st.Picks != 0 || st.Usage != 0) {
 		t.Fatalf("warmup counted as traffic: %+v", st)
 	}
-	if a := weeklyState(t, e, "A"); a.WeeklyState != WeeklyOpen || !a.WarmupPlanAt.IsZero() || a.WarmupLastResult != WarmupSent {
+	if a := weeklyState(t, e, "A"); a.WeeklyState != WeeklyOpen || !a.WarmupPlanAt.IsZero() || a.WarmupLastResult != WarmupConfirmed {
 		t.Fatalf("after warmup: %+v", a)
 	}
 	ws := warmupEvents(*events)
@@ -242,16 +242,17 @@ func TestLegacyDryRunPeriodIsOpenedAfterUpgrade(t *testing.T) {
 func TestManualWarmupAndNotOpened(t *testing.T) {
 	e, c, events := warmupEngine(t, func(w *WarmupConfig) { w.Enabled = false })
 	seedWeekly(e, "OPEN", t0.Add(48*time.Hour), 10)
-	if err := e.ForceWarmup("OPEN"); err != ErrWindowRunning {
+	if err := e.CheckBatchWarmup("OPEN"); err != ErrWindowRunning {
 		t.Fatalf("manual on a running window: %v", err)
 	}
 	if e.WarmupWanted() {
 		t.Fatal("WarmupWanted with nothing to do")
 	}
-	if err := e.ForceWarmup("NEW"); err != nil {
+	e.ApplyProbe("NEW", ProbeResult{WeeklyIdle: true}, c.Now())
+	job, err := e.StartVerifiedWarmup("NEW", c.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
-	job := e.WarmupTick(allow("NEW", "OPEN"))
 	if job == nil || !job.Manual || job.AuthID != "NEW" {
 		t.Fatalf("manual job: %+v", job)
 	}

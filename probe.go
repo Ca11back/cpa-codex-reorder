@@ -14,7 +14,7 @@ import (
 
 // Quota queries are driven by the dashboard: it asks the plugin which accounts
 // to query (probe-targets), sends each query through CPA's own
-// POST /v0/management/api-call (CPA fills in the account's token and uses the
+// POST /v8/management/requests/api-call (CPA fills in the account's token and uses the
 // account's proxy_url), and hands the response to the plugin (probe). The plugin
 // itself never sends a request and never holds a token.
 

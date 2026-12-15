@@ -12,8 +12,7 @@ const maxRankingEntries = 12
 const (
 	// WeeklyOpen: a weekly window is running and its reset time is known.
 	WeeklyOpen = "open"
-	// WeeklyProvisional: the plugin just routed to the account and assumes its
-	// window opened then; real data arrives with the first response.
+	// WeeklyProvisional: a request is waiting for quota data, for at most pendingTTL.
 	WeeklyProvisional = "provisional"
 	// WeeklyRefreshed: the last known window has reset and nothing has used the
 	// account since, so no window is running.
@@ -35,7 +34,7 @@ type RankEntry struct {
 	Opened bool `json:"opened"`
 	// ResetAt is the weekly reset; accounts without a running window use now + 7 days.
 	ResetAt time.Time `json:"reset_at"`
-	// RemainingPercent is the weekly quota left (100 when no window is running).
+	// RemainingPercent is undefined for unknown and pending states (zero weight).
 	RemainingPercent float64 `json:"remaining_percent"`
 	Multiplier       float64 `json:"multiplier"`
 	// Remaining is RemainingPercent × Multiplier, in "1x account percent" units.
@@ -91,16 +90,22 @@ func rankEntry(cfg Config, acc *account, loads map[string]int, now time.Time) Ra
 		entry.Opened = true
 		entry.ResetAt = acc.Weekly.ResetAt
 		entry.RemainingPercent = clampPercent(100 - acc.Weekly.UsedPercent)
-	case !acc.ProvisionalOpenAt.IsZero() && acc.ProvisionalOpenAt.Add(weekLength).After(now):
+	case acc.pending(now):
 		entry.WeeklyState = WeeklyProvisional
+		entry.RemainingPercent = 0
 		entry.Opened = true
 		entry.ResetAt = acc.ProvisionalOpenAt.Add(weekLength)
+	case !acc.ProvisionalOpenAt.IsZero() || acc.Uncertain:
+		// A missing callback is not evidence that the account is still idle.
+		entry.WeeklyState = WeeklyUnknown
+		entry.RemainingPercent = 0
 	case acc.Weekly != nil:
 		entry.WeeklyState = WeeklyRefreshed
 	case !acc.WeeklyIdleAt.IsZero():
 		entry.WeeklyState = WeeklyIdle
 	default:
 		entry.WeeklyState = WeeklyUnknown
+		entry.RemainingPercent = 0
 	}
 	entry.Remaining = entry.RemainingPercent * entry.Multiplier
 	shift := time.Duration(entry.Remaining * cfg.UrgencyMinutesPerPercent * float64(time.Minute))
@@ -118,6 +123,18 @@ func clampPercent(p float64) float64 {
 	return p
 }
 
+// Unknown accounts may receive ordinary traffic but never precede a
+// confirmed idle account under unopened_first.
+func openClass(r *RankEntry) int {
+	if r.Opened {
+		return 2
+	}
+	if r.WeeklyState == WeeklyUnknown {
+		return 1
+	}
+	return 0
+}
+
 // compareField returns -1 when a ranks before b on field f, 1 when after, 0 on a tie.
 func compareField(f string, a, b *RankEntry) int {
 	switch f {
@@ -126,9 +143,9 @@ func compareField(f string, a, b *RankEntry) int {
 	case FieldPriority:
 		return cmpInt(b.Priority, a.Priority)
 	case FieldUnopenedFirst:
-		return cmpBool(!a.Opened, !b.Opened)
+		return cmpInt(openClass(a), openClass(b))
 	case FieldUnopenedLast:
-		return cmpBool(a.Opened, b.Opened)
+		return cmpInt(openClass(b), openClass(a))
 	case FieldUrgency:
 		return cmpTime(a.UrgencyAt, b.UrgencyAt)
 	case FieldReset:
@@ -210,12 +227,18 @@ func rankingReason(entries []RankEntry, by string) string {
 		}
 		return "其余候选账号额度已用尽"
 	case FieldSessions:
-		return fmt.Sprintf("活跃会话最少（%d，次优 %d）", top.Load, next.Load)
+		return fmt.Sprintf("有效绑定最少（%d，次优 %d）", top.Load, next.Load)
 	case FieldPriority:
 		return fmt.Sprintf("CPA 优先级最高（%d，次优 %d）", top.Priority, next.Priority)
 	case FieldUnopenedFirst:
+		if top.WeeklyState == WeeklyUnknown {
+			return "额度未知，分配普通请求以获取额度"
+		}
 		return "周额度未开窗，先用它开窗（" + weeklyStateText(top.WeeklyState) + "）"
 	case FieldUnopenedLast:
+		if top.WeeklyState == WeeklyUnknown {
+			return "额度未知，已确认未开窗的账号靠后"
+		}
 		return "周额度已开窗，未开窗的账号靠后"
 	case FieldUrgency:
 		return fmt.Sprintf("紧迫度最高：折算到期 %s（周额度 %s 重置，剩余 %s）；次优 %s",
@@ -234,7 +257,7 @@ func weeklyStateText(state string) string {
 	case WeeklyOpen:
 		return "周额度已开窗"
 	case WeeklyProvisional:
-		return "刚分配，按此刻开窗估算周额度"
+		return "请求待确认"
 	case WeeklyRefreshed:
 		return "上个周窗口已重置，之后没用过"
 	case WeeklyIdle:
@@ -249,6 +272,9 @@ func fmtClock(t time.Time) string {
 }
 
 func fmtRemaining(r RankEntry) string {
+	if r.WeeklyState == WeeklyUnknown || r.WeeklyState == WeeklyProvisional {
+		return "未知"
+	}
 	if r.Multiplier != 1 {
 		return fmt.Sprintf("%.0f%% × %gx", r.RemainingPercent, r.Multiplier)
 	}

@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 env:
-  CPA_VERSION: '8.1.2'
+  CPA_VERSION: '8.0.44'
 
 concurrency:
   group: release-${{ inputs.version }}

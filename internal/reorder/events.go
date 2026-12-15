@@ -74,6 +74,9 @@ type TopEntry struct {
 
 // WindowEndEvent reports a weekly window that has ended.
 type WindowEndEvent struct {
+	EndedAt time.Time `json:"ended_at"`
+	Reason  string    `json:"reason"`
+	Trusted bool      `json:"trusted"`
 	AuthID  string    `json:"auth"`
 	ResetAt time.Time `json:"reset_at"`
 	// Early is set when the window was replaced before its announced reset time.
@@ -207,6 +210,22 @@ func (e *Engine) countPickLocked(res PickResult, now time.Time) {
 		increment(&c.kinds, res.Kind)
 		return
 	}
+	m := e.activityLocked(now)
+	increment(&m.Picks, res.Kind)
+	if res.Kind == KindNew || res.Kind == KindRebind {
+		d := e.decisions[len(e.decisions)-1]
+		if res.Kind == KindNew {
+			increment(&m.Rules, d.DecidedBy)
+		} else if d.Failover != nil {
+			why := "other"
+			if len(d.Failover.ExhaustedWindows) > 0 {
+				why = "exhausted"
+			} else if !d.Failover.BoundOffered {
+				why = "missing"
+			}
+			increment(&m.Moves, why)
+		}
+	}
 	c.picks++
 	increment(&c.kinds, res.Kind)
 	a := c.account(res.AuthID)
@@ -231,6 +250,8 @@ func (e *Engine) countPickLocked(res PickResult, now time.Time) {
 
 func (e *Engine) countUsageLocked(u UsageInput, now time.Time) {
 	c := e.countersLocked(now)
+	m := e.activityLocked(now)
+	m.Usage++
 	c.usage++
 	a := c.account(u.AuthID)
 	if !u.Failed {
@@ -241,6 +262,7 @@ func (e *Engine) countUsageLocked(u UsageInput, now time.Time) {
 	if u.StatusCode > 0 {
 		status = strconv.Itoa(u.StatusCode)
 	}
+	increment(&m.Failures, status)
 	increment(&c.failures, status)
 	increment(&a.failures, status)
 }
@@ -283,21 +305,33 @@ func pickEvent(d Decision) PickEvent {
 }
 
 // closeWeeklyLocked emits EventWindowEnd once for the account's stored weekly
-// window when it has ended by now, or when replaced reports that a newer window
-// replaces it.
-func (e *Engine) closeWeeklyLocked(acc *account, now time.Time, replaced bool) {
+// window when it has expired, or earlier if an observation explicitly
+// superseded it. Early endings never count toward utilization.
+func (e *Engine) closeWeeklyLocked(acc *account, now time.Time, replacement string) {
 	w := acc.Weekly
 	if w == nil || w.ResetAt.IsZero() || sameWindow(acc.WeeklyEndLogged, w.ResetAt) {
 		return
 	}
 	early := w.ResetAt.After(now)
-	if early && !replaced {
+	if early && replacement == "" {
 		return
 	}
 	acc.WeeklyEndLogged = w.ResetAt
 	e.dirty = true
 	mult := e.cfg.Multiplier(acc.ID)
-	e.emitLocked(EventWindowEnd, WindowEndEvent{
+	end, reason := w.ResetAt, "expired"
+	switch {
+	case early:
+		end, reason = now, replacement
+	case w.ObservedAt.IsZero() || w.ObservedAt.After(w.ResetAt):
+		reason = "unknown"
+	case w.ResetAt.Sub(w.ObservedAt) > time.Hour:
+		reason = "stale"
+	}
+	ev := WindowEndEvent{
+		EndedAt:        logTime(end),
+		Reason:         reason,
+		Trusted:        reason == "expired",
 		AuthID:         acc.ID,
 		ResetAt:        logTime(w.ResetAt),
 		Early:          early,
@@ -305,7 +339,12 @@ func (e *Engine) closeWeeklyLocked(acc *account, now time.Time, replaced bool) {
 		LastObservedAt: logTime(w.ObservedAt),
 		Multiplier:     mult,
 		Unused:         clampPercent(100-w.UsedPercent) * mult,
-	})
+	}
+	acc.History = append(acc.History, ev)
+	if len(acc.History) > 12 {
+		acc.History = acc.History[len(acc.History)-12:]
+	}
+	e.emitLocked(EventWindowEnd, ev)
 }
 
 // sameWindow treats reset times less than earlyResetGap apart as the same
@@ -325,7 +364,8 @@ func (e *Engine) CloseEndedWindows() {
 	defer e.mu.Unlock()
 	now := e.now()
 	for _, acc := range e.accounts {
-		e.closeWeeklyLocked(acc, now, false)
+		e.closeWeeklyLocked(acc, now, "")
+		e.verifyWarmupLocked(acc, now)
 	}
 }
 
@@ -352,7 +392,7 @@ func (e *Engine) TakeStatsMode(full bool) *Stats {
 	defer e.mu.Unlock()
 	now := e.now()
 	for _, acc := range e.accounts {
-		e.closeWeeklyLocked(acc, now, false)
+		e.closeWeeklyLocked(acc, now, "")
 	}
 	c := e.countersLocked(now)
 	loads := e.loadsLocked(now)

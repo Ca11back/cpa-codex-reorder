@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -231,7 +233,7 @@ func TestManagementRegistrationMatchesHostSchema(t *testing.T) {
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Routes) != 6 || resp.Routes[4].Path != warmupPath || resp.Routes[5].Path != warmupBatchPath || resp.Routes[5].Method != http.MethodPost || resp.Routes[0].Path != statePath || resp.Routes[0].Method != http.MethodGet ||
+	if len(resp.Routes) != 8 || resp.Routes[6].Path != drainPath || resp.Routes[7].Path != checkPath || resp.Routes[4].Path != warmupPath || resp.Routes[5].Path != warmupBatchPath || resp.Routes[5].Method != http.MethodPost || resp.Routes[0].Path != statePath || resp.Routes[0].Method != http.MethodGet ||
 		resp.Routes[1].Path != previewPath || resp.Routes[1].Method != http.MethodPost ||
 		resp.Routes[2].Path != probeTargetsPath || resp.Routes[2].Method != http.MethodGet ||
 		resp.Routes[3].Path != probePath || resp.Routes[3].Method != http.MethodPost {
@@ -683,6 +685,29 @@ func TestLineageFromMetadataAndHeaders(t *testing.T) {
 	}
 }
 
+func manualServer(t *testing.T) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/resource/plugins/codex-reorder/dashboard":
+			w.Header().Set(warmupLoopbackHeader, warmupInstance)
+			w.WriteHeader(204)
+		case "/v8/management/requests/api-call":
+			if r.Header.Get("X-Management-Key") != "test" {
+				w.WriteHeader(401)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 200, "body": `{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800}}}`})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cfg := engine.Config()
+	cfg.WarmupManagementPort = srv.Listener.Addr().(*net.TCPAddr).Port
+	engine.SetConfig(cfg)
+	engine.ApplyProbe("a.json", reorder.ProbeResult{WeeklyIdle: true}, time.Now())
+}
 func TestManualWarmupSendsPinnedRequest(t *testing.T) {
 	probeHost(t)
 	var mu sync.Mutex
@@ -702,7 +727,12 @@ func TestManualWarmupSendsPinnedRequest(t *testing.T) {
 		"X-Codex-Secondary-Used-Percent": {"5"}, "X-Codex-Secondary-Window-Minutes": {"10080"}, "X-Codex-Secondary-Reset-After-Seconds": {"90000"},
 	}})
 	post := func(id string) pluginapi.ManagementResponse {
-		return mgmtCall(t, http.MethodPost, warmupPath, "", `{"auth_id":"`+id+`"}`)
+		var resp pluginapi.ManagementResponse
+		raw := call(t, pluginabi.MethodManagementHandle, managementRequest{Method: "POST", Path: warmupPath, Body: []byte(`{"auth_id":"` + id + `"}`), Headers: http.Header{"X-Management-Key": {"test"}}})
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
 	}
 	if resp := post("b.json"); resp.StatusCode != http.StatusConflict {
 		t.Fatalf("running window: %d %s", resp.StatusCode, resp.Body)
@@ -710,10 +740,18 @@ func TestManualWarmupSendsPinnedRequest(t *testing.T) {
 	if resp := post("off.json"); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("disabled account: %d", resp.StatusCode)
 	}
+	if resp := post("a.json"); resp.StatusCode != 409 {
+		t.Fatal("must not open unknown account")
+	}
+	manualServer(t)
+	saverMu.Lock()
+	saverStop = make(chan struct{})
+	saverMu.Unlock()
+	t.Cleanup(func() { saverMu.Lock(); saverStop = nil; saverMu.Unlock() })
 	if resp := post("a.json"); resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("queue: %d %s", resp.StatusCode, resp.Body)
 	}
-	runWarmup(make(chan struct{}))
+	runWarmupBatch(make(chan struct{}))
 	mu.Lock()
 	defer mu.Unlock()
 	if len(sent) != 1 {
@@ -749,11 +787,11 @@ func TestQuiesceDoesNotWaitForAnOpeningRequest(t *testing.T) {
 		}
 		return listHost(method, payload)
 	}
+	manualServer(t)
 	startSaver()
-	if err := engine.ForceWarmup("a.json"); err != nil {
-		t.Fatal(err)
+	if status, resp := queueWarmup([]byte(`{"auth_id":"a.json"}`), http.Header{"X-Management-Key": {"test"}}); status != 202 {
+		t.Fatal(status, resp)
 	}
-	wakeWarmup()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
