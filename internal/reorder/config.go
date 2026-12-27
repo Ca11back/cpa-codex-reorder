@@ -49,11 +49,6 @@ type Config struct {
 	SessionTTL time.Duration
 	// StatePath is where bindings and quota snapshots are persisted. Empty disables persistence.
 	StatePath string
-	// ManageAPIKeys also lets the plugin schedule Codex API keys from CPA's config
-	// (codex-api-key). By default only account credentials (OAuth / PAT auth files)
-	// are scheduled: API keys have no Codex quota windows, so the ranking rules do
-	// not apply to them, and CPA keeps choosing among them itself.
-	ManageAPIKeys bool
 	// QuotaProbeURL is the quota endpoint the dashboard queries through CPA's
 	// api-call. Not shown in the plugin settings; only tests change it.
 	QuotaProbeURL string
@@ -124,8 +119,8 @@ func (c Config) Summary() string {
 	if c.StatsInterval > 0 {
 		stats = c.StatsInterval.String()
 	}
-	summary := fmt.Sprintf("order=%s urgency_minutes_per_percent=%g plan_multipliers={%s} session_ttl=%s state_path=%q manage_api_keys=%t stats_interval=%s",
-		strings.Join(c.Order, ","), c.UrgencyMinutesPerPercent, strings.Join(plans, ","), c.SessionTTL, c.StatePath, c.ManageAPIKeys, stats)
+	summary := fmt.Sprintf("order=%s urgency_minutes_per_percent=%g plan_multipliers={%s} session_ttl=%s state_path=%q stats_interval=%s",
+		strings.Join(c.Order, ","), c.UrgencyMinutesPerPercent, strings.Join(plans, ","), c.SessionTTL, c.StatePath, stats)
 	if c.QuotaProbeURL != DefaultQuotaProbeURL {
 		summary += fmt.Sprintf(" quota_probe_url=%q", c.QuotaProbeURL)
 	}
@@ -144,7 +139,6 @@ type rawConfig struct {
 	PlanMultipliers           yaml.Node `yaml:"plan_multipliers"`
 	SessionTTL                *string   `yaml:"session_ttl"`
 	StatePath                 *string   `yaml:"state_path"`
-	ManageAPIKeys             *bool     `yaml:"manage_api_keys"`
 	QuotaProbeURL             *string   `yaml:"quota_probe_url"`
 	WarmupManagementPort      *int      `yaml:"warmup_management_port"`
 	WarmupAPIKeyFile          *string   `yaml:"warmup_api_key_file"`
@@ -158,10 +152,11 @@ type rawConfig struct {
 	WarmupSpacing             *string   `yaml:"warmup_spacing"`
 	WarmupMaxPerAccountPerDay *int      `yaml:"warmup_max_per_account_per_day"`
 	WarmupCheckInterval       *string   `yaml:"warmup_check_interval"`
-	// Removed in 0.2.0 / 0.6.2; detected only to warn.
+	// Removed options are detected only to warn.
 	MaxSessionsPerAccount *int      `yaml:"max_sessions_per_account"`
 	WarmupMaxPerDay       yaml.Node `yaml:"warmup_max_per_day"`
 	WarmupDryRun          yaml.Node `yaml:"warmup_dry_run"`
+	RemovedManageAPIKeys  yaml.Node `yaml:"manage_api_keys"`
 	FailoverRebindAfter   yaml.Node `yaml:"failover_rebind_after"`
 }
 
@@ -226,9 +221,6 @@ func parseOnto(cfg Config, raw []byte) (Config, error) {
 	if rc.StatePath != nil {
 		cfg.StatePath = strings.TrimSpace(*rc.StatePath)
 	}
-	if rc.ManageAPIKeys != nil {
-		cfg.ManageAPIKeys = *rc.ManageAPIKeys
-	}
 	if rc.StatsInterval != nil {
 		d, err := parseStatsInterval(*rc.StatsInterval)
 		if err != nil {
@@ -260,6 +252,9 @@ func parseOnto(cfg Config, raw []byte) (Config, error) {
 	}
 	if rc.MaxSessionsPerAccount != nil {
 		cfg.Warnings = append(cfg.Warnings, "max_sessions_per_account 已移除，不再生效；会话均摊由 order 里的 sessions 决定")
+	}
+	if rc.RemovedManageAPIKeys.Kind != 0 {
+		cfg.Warnings = append(cfg.Warnings, "manage_api_keys 已移除，请删除此配置。上游 API Key 始终由 CPA 调度。")
 	}
 	if rc.FailoverRebindAfter.Kind != 0 {
 		cfg.Warnings = append(cfg.Warnings, "failover_rebind_after 已移除，可以删掉：原账号这次服务不了就立即改绑、不再转回（同 CPA 默认的 session-affinity-rebind-on: any）")
@@ -370,6 +365,10 @@ func parsePlanMultipliers(node *yaml.Node) (map[string]float64, error) {
 		return nil, fmt.Errorf("plan_multipliers must map auth IDs to numbers")
 	}
 	for id, v := range plans {
+		if IsAPIKeyID(id) {
+			delete(plans, id)
+			continue
+		}
 		if id == "" {
 			return nil, fmt.Errorf("plan_multipliers: empty auth ID")
 		}

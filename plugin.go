@@ -20,7 +20,7 @@ import (
 
 const (
 	pluginName    = "codex-reorder"
-	pluginVersion = "0.7.0"
+	pluginVersion = "0.7.3"
 	pluginAuthor  = "cpa-codex-reorder"
 	// pluginRepository must be non-empty: CPA rejects plugins without a repository URL.
 	pluginRepository = "https://github.com/Ca11back/cpa-codex-reorder"
@@ -286,12 +286,6 @@ func pluginRegistration() registration {
 					Default:     2,
 					Description: "每个账号每天最多自动开窗几次（成功、失败都算，手动“立即开窗”不计入）。同一次未开窗只开一次、失败顺延到第二天，所以正常最多 1 次；这个上限防止状态来回跳时反复开。",
 				},
-				{
-					Name:        "manage_api_keys",
-					Type:        pluginapi.ConfigFieldTypeBoolean,
-					Default:     false,
-					Description: "是否也调度配置文件里的 Codex API Key（codex-api-key）。默认否：插件只调度账号凭证（OAuth / PAT 授权文件），API Key 没有 Codex 额度窗口，交给 CPA 自己选。只有 API Key 可用、或 API Key 的优先级高于所有可用账号时，整次选号交回 CPA。",
-				},
 			},
 		},
 		Capabilities: capabilities{
@@ -310,7 +304,7 @@ func handlePick(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("decode scheduler.pick: %w", err)
 	}
-	in, ok := pickInput(req, engine.Config().ManageAPIKeys)
+	in, ok := pickInput(req)
 	if !ok {
 		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
 	}
@@ -326,9 +320,9 @@ func handlePick(raw []byte) ([]byte, error) {
 
 // pickInput reduces a scheduler request to the candidates the plugin schedules.
 // It reports false when the whole pick is left to CPA: other or mixed providers,
-// or (unless manageKeys) no account credential available, or an API key ranked
+// or no account credential available, or an API key ranked
 // above every available account by CPA priority.
-func pickInput(req pluginapi.SchedulerPickRequest, manageKeys bool) (reorder.PickInput, bool) {
+func pickInput(req pluginapi.SchedulerPickRequest) (reorder.PickInput, bool) {
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	if provider != "" && provider != reorder.ProviderCodex {
 		return reorder.PickInput{}, false
@@ -344,7 +338,7 @@ func pickInput(req pluginapi.SchedulerPickRequest, manageKeys bool) (reorder.Pic
 			// between two schedulers.
 			return reorder.PickInput{}, false
 		}
-		if !manageKeys && isConfigAPIKey(c) {
+		if isConfigAPIKey(c) {
 			if !hasKey || c.Priority > keyPriority {
 				keyPriority = c.Priority
 			}
@@ -410,15 +404,20 @@ func isConfigAPIKey(c pluginapi.SchedulerAuthCandidate) bool {
 	if source := strings.ToLower(strings.TrimSpace(c.Attributes["source"])); strings.HasPrefix(source, "config:") {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(c.Attributes["auth_kind"]), "apikey") {
-		return true
-	}
-	return strings.Contains(strings.ToLower(c.ID), ":apikey:")
+	return isAPIKey(c.ID, c.Attributes["auth_kind"])
 }
 
-// isAPIKeyUsage reports a usage record served by a config API key.
+// CPA uses different spellings for scheduler, usage and host credential records.
+func isAPIKey(id, kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "apikey", "api_key", "api-key":
+		return true
+	}
+	return reorder.IsAPIKeyID(id)
+}
+
 func isAPIKeyUsage(rec pluginapi.UsageRecord) bool {
-	return strings.EqualFold(strings.TrimSpace(rec.AuthType), "apikey") || strings.Contains(strings.ToLower(rec.AuthID), ":apikey:")
+	return isAPIKey(rec.AuthID, rec.AuthType)
 }
 
 func metaString(meta map[string]any, key string) string {
@@ -438,7 +437,7 @@ func handleUsage(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, fmt.Errorf("decode usage.handle: %w", err)
 	}
-	if !engine.Config().ManageAPIKeys && isAPIKeyUsage(rec) {
+	if isAPIKeyUsage(rec) {
 		// API keys are left to CPA; tracking them would only add accounts without quota data.
 		return okEnvelope(struct{}{})
 	}
@@ -685,10 +684,9 @@ type hostAuthList struct {
 	Files []pluginapi.HostAuthFileEntry `json:"files"`
 }
 
-// hostAccounts reads CPA's credential list. It returns the Codex entries, the set
-// of IDs CPA knows (nil if the list failed), and the usable preview candidates. host.auth.list
-// covers file-backed (OAuth) credentials; credentials it does not list, such as
-// config API keys, fall back to "recently offered by CPA" in the preview.
+// hostAccounts is the shared account list for the dashboard, ranking, probes,
+// draining and warmup. Newer CPA versions also list upstream API keys here.
+// A nil known set indicates a failed lookup, distinct from an empty account list.
 func hostAccounts() (map[string]pluginapi.HostAuthFileEntry, map[string]bool, []reorder.Candidate, error) {
 	entries := map[string]pluginapi.HostAuthFileEntry{}
 	known := map[string]bool{}
@@ -703,7 +701,7 @@ func hostAccounts() (map[string]pluginapi.HostAuthFileEntry, map[string]bool, []
 	}
 	now := time.Now()
 	for _, entry := range list.Files {
-		if !isCodexEntry(entry) || entry.ID == "" {
+		if !isCodexEntry(entry) || entry.ID == "" || isAPIKey(entry.ID, entry.AccountType) {
 			continue
 		}
 		entries[entry.ID] = entry

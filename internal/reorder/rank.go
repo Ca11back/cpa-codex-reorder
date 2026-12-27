@@ -95,7 +95,12 @@ func rankEntry(cfg Config, acc *account, loads map[string]int, now time.Time) Ra
 		entry.RemainingPercent = 0
 		entry.Opened = true
 		entry.ResetAt = acc.ProvisionalOpenAt.Add(weekLength)
-	case !acc.ProvisionalOpenAt.IsZero() || acc.Uncertain:
+	case acc.awaitingWarmup(now):
+		entry.WeeklyState = WeeklyProvisional
+		entry.RemainingPercent = 0
+		entry.Opened = true
+		entry.ResetAt = acc.WarmupLastAt.Add(weekLength)
+	case !acc.ProvisionalOpenAt.IsZero() || acc.Uncertain || acc.needsWarmupEvidence():
 		// A missing callback is not evidence that the account is still idle.
 		entry.WeeklyState = WeeklyUnknown
 		entry.RemainingPercent = 0

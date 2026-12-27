@@ -21,6 +21,11 @@ import (
 // ProviderCodex is the CPA provider key handled by this plugin.
 const ProviderCodex = "codex"
 
+// IsAPIKeyID also identifies legacy state records without credential metadata.
+func IsAPIKeyID(id string) bool {
+	return strings.Contains(strings.ToLower(id), ":apikey:")
+}
+
 const (
 	pendingTTL       = 3 * time.Minute
 	weekLength       = 7 * 24 * time.Hour
@@ -344,7 +349,7 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 	ids := make([]string, 0, len(in.Candidates))
 	offered := make(map[string]bool, len(in.Candidates))
 	for _, c := range in.Candidates {
-		if c.ID == "" || offered[c.ID] {
+		if c.ID == "" || offered[c.ID] || IsAPIKeyID(c.ID) {
 			continue
 		}
 		acc := e.ensureAccountLocked(c.ID)
@@ -499,7 +504,7 @@ func (e *Engine) HandleUsage(u UsageInput) {
 		at = now
 	}
 	ref, hasRef := e.selections[u.SelectionID]
-	if u.AuthID == "" {
+	if u.AuthID == "" || IsAPIKeyID(u.AuthID) {
 		return
 	}
 	_, known := e.accounts[u.AuthID]

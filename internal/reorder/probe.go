@@ -38,8 +38,11 @@ func (e *Engine) ApplyProbe(authID string, res ProbeResult, observedAt time.Time
 		acc.LastProbeError = ""
 	}
 	ev := ProbeEvent{At: logTime(now), AuthID: authID}
+	// Don't advance an idle timestamp past an in-flight usage callback.
+	// It may carry an earlier observation time even if delivered after this probe.
+	opening := e.pendingWarmup[authID] != "" || acc.awaitingWarmup(observedAt)
 	if res.Weekly != nil || res.WeeklyIdle {
-		if !e.observeWeekly(acc, res.Weekly, res.WeeklyIdle, observedAt, now) {
+		if (opening && res.WeeklyIdle) || !e.observeWeekly(acc, res.Weekly, res.WeeklyIdle, observedAt, now) {
 			ev.Ignored = append(ev.Ignored, "weekly")
 		}
 	}
@@ -50,7 +53,7 @@ func (e *Engine) ApplyProbe(authID string, res ProbeResult, observedAt time.Time
 	if res.NoShort {
 		status = ShortStateNone
 	}
-	if (res.Short != nil || status != "") && !acc.observeShort(res.Short, status, observedAt) {
+	if (res.Short != nil || status != "") && ((opening && res.ShortIdle) || !acc.observeShort(res.Short, status, observedAt)) {
 		ev.Ignored = append(ev.Ignored, "short")
 	}
 	e.dirty = true
@@ -128,6 +131,11 @@ func (e *Engine) ProbeInfo(authID string) ProbeInfo {
 	info := ProbeInfo{DataAt: acc.WeeklyIdleAt, LastProbeAt: acc.LastProbeAt, LastProbeError: acc.LastProbeError}
 	if acc.Weekly != nil && acc.Weekly.ObservedAt.After(info.DataAt) {
 		info.DataAt = acc.Weekly.ObservedAt
+	}
+	// An opening has invalidated the preflight reading. Allow an explicit
+	// refresh while waiting for confirmation, even inside the freshness window.
+	if acc.needsWarmupEvidence() {
+		info.DataAt = time.Time{}
 	}
 	return info
 }

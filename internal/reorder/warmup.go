@@ -103,6 +103,17 @@ func (e *Engine) AccessBlocked() string {
 	return ""
 }
 
+func (a *account) awaitingWarmup(now time.Time) bool {
+	return a.WarmupLastResult == WarmupSent && now.Before(a.WarmupLastAt.Add(warmupVerifyAfter))
+}
+
+// A preflight "idle" reading cannot establish that a successful opening
+// failed. Keep the account out of the opening queue until a fresh observation.
+func (a *account) needsWarmupEvidence() bool {
+	return (a.WarmupLastResult == WarmupSent || a.WarmupLastResult == WarmupNotOpened) &&
+		!a.WeeklyIdleAt.After(a.WarmupLastAt) && (a.Weekly == nil || !a.Weekly.ObservedAt.After(a.WarmupLastAt))
+}
+
 func (e *Engine) verifyWarmupLocked(a *account, now time.Time) {
 	if a.WarmupLastResult == WarmupSent && now.Sub(a.WarmupLastAt) >= warmupVerifyAfter {
 		if a.Weekly.Active(now) && !a.Weekly.ObservedAt.Before(a.WarmupLastAt) && a.Weekly.ObservedAt.Sub(a.WarmupLastAt) <= warmupVerifyAfter {
@@ -332,6 +343,9 @@ func (e *Engine) checkBatchWarmupLocked(acc *account, now time.Time) error {
 	if acc == nil {
 		return ErrWarmupUnconfirmed
 	}
+	if e.pendingWarmup[acc.ID] != "" || acc.awaitingWarmup(now) {
+		return ErrWarmupBusy
+	}
 	entry := rankEntry(e.cfg, acc, nil, now)
 	if entry.Opened {
 		return ErrWindowRunning
@@ -341,10 +355,6 @@ func (e *Engine) checkBatchWarmupLocked(acc *account, now time.Time) error {
 	}
 	if acc.Draining {
 		return ErrDraining
-	}
-	if e.pendingWarmup[acc.ID] != "" ||
-		(acc.WarmupLastResult == WarmupSent && now.Sub(acc.WarmupLastAt) < warmupVerifyAfter) {
-		return ErrWarmupBusy
 	}
 	if entry.WeeklyState == WeeklyUnknown {
 		return ErrWarmupUnconfirmed
@@ -374,11 +384,12 @@ func (e *Engine) StartVerifiedWarmup(authID string, observedAt time.Time) (*Warm
 	return e.startWarmupLocked(acc, true, now), nil
 }
 
-func (e *Engine) WeeklyWindowOpen(authID string) bool {
+func (e *Engine) WarmupQuotaReady(authID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	acc := e.accounts[authID]
-	return acc != nil && acc.Weekly.Active(e.now())
+	now := e.now()
+	return acc != nil && acc.Weekly.Active(now) && (acc.Short.Active(now) || acc.ShortStatus == ShortStateNone)
 }
 
 // FinishWarmup records the outcome of a sent request. errMsg is empty when CPA

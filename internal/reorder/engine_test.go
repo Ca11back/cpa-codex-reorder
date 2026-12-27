@@ -546,6 +546,32 @@ func TestConcurrentNewSessionsSpreadEvenly(t *testing.T) {
 	}
 }
 
+func TestLegacyAPIKeysNotRestored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	e, c := newTestEngine(t, func(cfg *Config) { cfg.StatePath = path })
+	pick(t, e, "account", "oauth.json")
+	pick(t, e, "legacy", "old")
+	const key = "codex:apikey:old"
+	e.accounts["old"].ID = key
+	for _, s := range e.sessions {
+		if s.AuthID == "old" {
+			s.AuthID = key
+		}
+	}
+	if err := e.SaveState(); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewEngine(e.Config())
+	restored.SetClock(c.Now)
+	if err := restored.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	snap := restored.Snapshot(nil, nil)
+	if len(snap.Accounts) != 1 || snap.Accounts[0].ID != "oauth.json" || len(snap.Sessions) != 1 || snap.Sessions[0].AuthID != "oauth.json" {
+		t.Fatalf("unexpected restored state: %+v", snap)
+	}
+}
+
 func TestStateRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	e, c := newTestEngine(t, func(cfg *Config) { cfg.StatePath = path })
@@ -631,7 +657,9 @@ func TestSnapshotExcludesRecentlyRemovedAuthFileFromPreview(t *testing.T) {
 	if res := pick(t, e, "existing-session", removed); res.AuthID != removed {
 		t.Fatalf("initial pick = %+v", res)
 	}
-	pick(t, e, "key-session", apiKey)
+	if res := e.Pick(PickInput{SessionID: "key-session", Candidates: cands(apiKey)}); res.Handled {
+		t.Fatal("API key was scheduled")
+	}
 	offered := []Candidate{{ID: "current.json"}}
 	known := map[string]bool{"current.json": true}
 	snap := e.Snapshot(offered, known)
@@ -639,7 +667,7 @@ func TestSnapshotExcludesRecentlyRemovedAuthFileFromPreview(t *testing.T) {
 	for _, a := range snap.Accounts {
 		orders[a.ID] = a.Order
 	}
-	if removedOrder, kept := orders[removed]; !kept || removedOrder != 0 || orders[apiKey] == 0 || orders["current.json"] == 0 {
+	if removedOrder, kept := orders[removed]; !kept || removedOrder != 0 || orders[apiKey] != 0 || orders["current.json"] == 0 {
 		t.Fatalf("unexpected account orders: %v", orders)
 	}
 	if recent := snap.Decisions[len(snap.Decisions)-1]; recent.AuthID != removed {

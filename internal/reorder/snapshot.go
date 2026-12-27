@@ -2,7 +2,6 @@ package reorder
 
 import (
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -27,7 +26,6 @@ type ConfigView struct {
 	PlanMultipliers          map[string]float64 `json:"plan_multipliers"`
 	SessionTTLSeconds        int64              `json:"session_ttl_seconds"`
 	StatePath                string             `json:"state_path"`
-	ManageAPIKeys            bool               `json:"manage_api_keys"`
 	// StatsIntervalSeconds is how often a stats line is written (0 = off).
 	StatsIntervalSeconds int64      `json:"stats_interval_seconds"`
 	Warmup               WarmupView `json:"warmup"`
@@ -110,9 +108,7 @@ type SessionView struct {
 	Parent string `json:"parent,omitempty"`
 }
 
-// recentCandidateWindow is how long an account counts as "offered" for the
-// dashboard preview after CPA last offered it, when CPA's credential list does
-// not cover it (config API-key credentials) or could not be read.
+// Recent account candidates are a fallback only when CPA cannot list credentials.
 const recentCandidateWindow = 10 * time.Minute
 
 // Snapshot returns the dashboard state and ranks the current CPA candidates.
@@ -207,7 +203,7 @@ func (e *Engine) accountViewLocked(acc *account, entry RankEntry, loads map[stri
 		ShortState:        shortState(acc, e.now()),
 		WarmupPlanAt:      acc.WarmupPlanAt,
 		WarmupDone:        !acc.WarmupFor.IsZero() && acc.WarmupDoneFor.Equal(acc.WarmupFor),
-		WarmupPending:     e.pendingWarmup[acc.ID] != "",
+		WarmupPending:     e.pendingWarmup[acc.ID] != "" || acc.awaitingWarmup(e.now()),
 		WeeklyIdleAt:      acc.WeeklyIdleAt,
 		Draining:          acc.Draining,
 		History:           append([]WindowEndEvent(nil), acc.History...),
@@ -247,24 +243,23 @@ func copyWindow(w *Window) *Window {
 	return &c
 }
 
-// previewIDsLocked fills gaps in CPA's credential list with recently offered
-// candidates. A successful list is authoritative for file-backed credentials.
+// A successful host list is authoritative, including when it is empty.
 func (e *Engine) previewIDsLocked(offered []Candidate, hostKnown map[string]bool, now time.Time) []string {
 	var ids []string
 	seen := map[string]bool{}
 	for _, c := range offered {
-		if c.ID == "" || seen[c.ID] {
+		if c.ID == "" || seen[c.ID] || IsAPIKeyID(c.ID) {
 			continue
 		}
 		ids = append(ids, c.ID)
 		seen[c.ID] = true
 	}
+	if hostKnown != nil {
+		return withoutDrained(ids, e.accounts)
+	}
 	recent := []string{}
 	for id, acc := range e.accounts {
-		if hostKnown != nil && strings.HasSuffix(strings.ToLower(id), ".json") {
-			continue
-		}
-		if !seen[id] && !hostKnown[id] && now.Sub(acc.LastCandidateAt) <= recentCandidateWindow {
+		if !seen[id] && !IsAPIKeyID(id) && now.Sub(acc.LastCandidateAt) <= recentCandidateWindow {
 			recent = append(recent, id)
 		}
 	}
@@ -321,7 +316,7 @@ func (e *Engine) viewAccountsLocked(offered []Candidate) map[string]*account {
 		accounts[id] = acc
 	}
 	for _, c := range offered {
-		if c.ID == "" {
+		if c.ID == "" || IsAPIKeyID(c.ID) {
 			continue
 		}
 		cp := account{ID: c.ID}
@@ -345,7 +340,6 @@ func configView(cfg Config) ConfigView {
 		PlanMultipliers:          plans,
 		SessionTTLSeconds:        int64(cfg.SessionTTL / time.Second),
 		StatePath:                cfg.StatePath,
-		ManageAPIKeys:            cfg.ManageAPIKeys,
 		StatsIntervalSeconds:     int64(cfg.StatsInterval / time.Second),
 		Warmup: WarmupView{
 			Mode:                cfg.Warmup.Mode(),
@@ -365,19 +359,4 @@ func configView(cfg Config) ConfigView {
 		},
 		Warnings: append([]string(nil), cfg.Warnings...),
 	}
-}
-
-// RecentCandidates lists accounts CPA offered as candidates within the window.
-func (e *Engine) RecentCandidates(within time.Duration) []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	now := e.now()
-	var ids []string
-	for id, acc := range e.accounts {
-		if !acc.LastCandidateAt.IsZero() && now.Sub(acc.LastCandidateAt) <= within {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	return ids
 }

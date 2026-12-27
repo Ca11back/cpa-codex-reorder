@@ -180,3 +180,79 @@ func TestActivityAndWindowHistoryPersistAndExpire(t *testing.T) {
 		t.Fatal(h)
 	}
 }
+
+// The quota endpoint rounds a just-started window to exactly the same 0% /
+// full duration as an idle account. The usage callback may race the probe.
+func TestOpeningAtZeroSurvivesAmbiguousProbe(t *testing.T) {
+	for _, order := range []string{"headers before finish", "headers during probe", "headers after probe"} {
+		t.Run(order, func(t *testing.T) {
+			e, c, events := warmupEngine(t, func(w *WarmupConfig) { w.DelayMin = 0; w.DelayMax = 0 })
+			idle := mustParse(t, usageBody(0, 18000, 0, 604800), c.Now())
+			e.ApplyProbe("A", idle, c.Now())
+			job, err := e.StartVerifiedWarmup("A", c.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := c.Now()
+			headers := weeklyHeaders(started.Add(weekLength), 0)
+			headers["X-Codex-Primary-Used-Percent"] = []string{"0"}
+			headers["X-Codex-Primary-Window-Minutes"] = []string{"300"}
+			delete(headers, "X-Codex-Primary-Reset-At")
+			headers["X-Codex-Primary-Reset-After-Seconds"] = []string{"18000"}
+			usage := func() { e.HandleUsage(UsageInput{Provider: ProviderCodex, AuthID: "A", At: started, Headers: headers}) }
+			if order == "headers before finish" {
+				usage()
+			}
+			e.FinishWarmup(job, 200, "")
+			c.Advance(time.Second)
+			at := c.Now()
+			if order == "headers during probe" {
+				usage()
+			}
+			e.ApplyProbe("A", mustParse(t, usageBody(0, 17999, 0, 604799), at), at)
+			if order == "headers after probe" {
+				if v := weeklyState(t, e, "A"); v.WeeklyState != WeeklyProvisional || !v.WarmupPending {
+					t.Errorf("unconfirmed window: %s pending=%v", v.WeeklyState, v.WarmupPending)
+				}
+				usage()
+			}
+			v := weeklyState(t, e, "A")
+			if v.WeeklyState != WeeklyOpen || v.ShortState != ShortStateOpen || v.WarmupLastResult != WarmupConfirmed || v.WarmupPending || len(windowEnds(*events)) != 0 {
+				t.Fatalf("weekly=%s short=%s result=%s ends=%d", v.WeeklyState, v.ShortState, v.WarmupLastResult, len(windowEnds(*events)))
+			}
+			c.Advance(10 * time.Minute)
+			if e.WarmupTick(allow("A")) != nil || e.CheckBatchWarmup("A") != ErrWindowRunning {
+				t.Fatal("duplicate opening allowed")
+			}
+			// A real reset later must still work.
+			e.ApplyProbe("A", mustParse(t, usageBody(0, 18000, 0, 604800), c.Now()), c.Now())
+			if v = weeklyState(t, e, "A"); v.WeeklyState != WeeklyIdle || v.ShortState != ShortStateIdle || len(windowEnds(*events)) != 1 {
+				t.Fatal("real reset blocked")
+			}
+		})
+	}
+}
+
+func TestMissingWarmupEvidenceInvalidatesPreflight(t *testing.T) {
+	e, c, _ := warmupEngine(t, func(w *WarmupConfig) { w.DelayMin = 0; w.DelayMax = 0 })
+	idle := mustParse(t, usageBody(0, 18000, 0, 604800), c.Now())
+	e.ApplyProbe("A", idle, c.Now())
+	job, err := e.StartVerifiedWarmup("A", c.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.FinishWarmup(job, 200, "")
+	c.Advance(5 * time.Second)
+	e.ApplyProbe("A", idle, c.Now())
+	if !errors.Is(e.CheckBatchWarmup("A"), ErrWarmupBusy) || !e.ProbeInfo("A").DataAt.IsZero() {
+		t.Fatal("pending opening was repeatable or skipped by refresh")
+	}
+	c.Advance(3 * time.Minute)
+	if e.WarmupTick(allow("A")) != nil || !errors.Is(e.CheckBatchWarmup("A"), ErrWarmupUnconfirmed) || weeklyState(t, e, "A").WeeklyState != WeeklyUnknown {
+		t.Fatal("old preflight reused after verification timeout")
+	}
+	e.ApplyProbe("A", idle, c.Now())
+	if err := e.CheckBatchWarmup("A"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -61,6 +61,10 @@ func (e *Engine) LoadState() error {
 		if acc == nil || acc.ID == "" {
 			continue
 		}
+		if IsAPIKeyID(acc.ID) {
+			e.dirty = true
+			continue
+		}
 		if acc.WarmupLastResult == legacyWarmupDryRun {
 			// A dry run did not open anything: the period is still to be handled.
 			acc.WarmupDoneFor, acc.WarmupLastResult = time.Time{}, ""
@@ -79,6 +83,10 @@ func (e *Engine) LoadState() error {
 			// stays on the account that was serving it.
 			s.AuthID, s.BoundAt, s.LegacyDetourAuthID = s.LegacyDetourAuthID, now, ""
 			e.dirty = true
+		}
+		if IsAPIKeyID(s.AuthID) {
+			e.dirty = true
+			continue
 		}
 		e.sessions[s.Key] = s
 	}

@@ -21,6 +21,14 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
   header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  /* Keep embedded controls clear of the host's floating top-right toolbar. */
+  .embedded header { justify-content: flex-start; padding-right: 220px; gap: 20px; }
+  @media (max-width: 960px) {
+    .embedded header { padding: 12px; gap: 8px; position: static; }
+    .embedded header h1 { width: 100%; min-height: 68px; padding-right: min(194px, 60%); }
+  }
+  #connectionNotice { margin: 12px 20px; overflow-wrap: anywhere; }
+  #status { overflow-wrap: anywhere; }
   h1 { font-size: 17px; margin: 0; }
   h1 small { color: var(--muted); font-weight: 400; margin-left: 6px; }
   h2 { font-size: 15px; margin: 0 0 10px; }
@@ -191,7 +199,7 @@
 <body>
 <header>
   <h1>Codex Reorder <small id="version"></small></h1>
-  <div class="row">
+  <div class="row" id="connectionControls">
     <form id="connect" class="row">
       <input id="key" type="password" placeholder="CPA 管理密钥" autocomplete="off">
       <button id="save" type="submit" class="primary">连接</button>
@@ -201,6 +209,7 @@
     <span id="status" class="muted"></span>
   </div>
 </header>
+<p id="connectionNotice" role="status" hidden></p>
 <main>
   <nav id="tabs" aria-label="面板导航">
     <button data-tab="accounts" aria-pressed="true">账号总览</button>
@@ -273,6 +282,17 @@
   const prefix = location.pathname.split("/v0/resource/")[0] || "";
   const stateURL = prefix + "/v0/management/codex-reorder/state";
   const $ = (id) => document.getElementById(id);
+  if (window.self !== window.top) document.documentElement.classList.add("embedded");
+  const notice = $("connectionNotice");
+  // A sandbox without allow-same-origin also blocks the management requests.
+  // Refuse to collect a key there, even when opened outside an iframe via CSP.
+  if (window.origin === "null") {
+    $("connectionControls").hidden = true;
+    document.querySelector("main").hidden = true;
+    notice.hidden = false;
+    notice.textContent = "当前页面处于隔离环境，无法访问管理接口。请从 CPA 官方管理中心的插件菜单或 CPA 原生地址打开 Reorder。";
+    return;
+  }
   const expanded = new Set();
   let timer = null;
   let paused = false;
@@ -343,7 +363,9 @@
     const ago = isSet(a.warmup_last_at) ? esc(since(a.warmup_last_at, now)) + "前" : "";
     if (a.warmup_pending) return `<div class="muted">开窗请求处理中</div>`;
     switch (a.warmup_last_result) {
-      case "confirmed": return `<div class="ok">${ago}已确认开窗</div>`;
+      case "confirmed":
+        if (!hasWeeklyWindow(a)) break;
+        return `<div class="ok">${ago}已确认开窗</div>`;
       case "failed":
         if (a.warmup_done) break;
         return `<div><span class="badge b-bad" title="${esc(a.warmup_last_error || "")}">开窗失败</span> <span class="muted">${ago}${isSet(a.warmup_plan_at) && mode !== "off" ? "，" + esc(fmtTime(a.warmup_plan_at)) + " 再试" : ""}</span></div>`;
@@ -362,11 +384,15 @@
     return `<div class="muted">计划 ${esc(fmtTime(a.warmup_plan_at))} 自动开窗</div>`;
   }
 
+  function hasWeeklyWindow(a) {
+    return a?.weekly_state === "open" && !!a.weekly;
+  }
+
   function weeklyCell(a, now) {
-    if (UNOPENED.includes(a.weekly_state)) return weeklyUnopened(a, now);
-    if (a.weekly_state === "open" && a.weekly) {
+    if (hasWeeklyWindow(a)) {
       return `${bar(a.weekly.used_percent)}<div>已用 ${esc(Math.round(a.weekly.used_percent))}%${fmtMult(a.multiplier)} · ${esc(fmtTime(a.weekly.reset_at))} 重置</div><div class="muted">还剩 ${esc(until(a.weekly.reset_at, now))}</div>`;
     }
+    if (a.warmup_pending) return `<span class="badge b-info">${a.warmup_last_result === "sent" ? "已发送，待确认" : "开窗中"}</span>`;
     if (a.weekly_state === "provisional") return `<span class="badge b-info">刚分配，等待额度数据</span>${fmtMult(a.multiplier)}<div class="muted">暂不自动开窗</div>`;
     return weeklyUnopened(a, now);
   }
@@ -394,6 +420,7 @@
       return `${bar(w.used_percent)}<div class="muted">${esc(Math.round(w.used_percent))}% · ${esc(fmtTime(w.reset_at))}</div>`;
     }
     if (a.short_state === "none") return `<span class="badge b-muted" title="查询结果里没有 5h 窗口（只有周额度的套餐）">无 5h 限制</span>`;
+    if (a.warmup_pending) return '<span class="muted">待确认</span>';
     if (a.short_state === "idle" || w) return `<span class="muted" title="5h 窗口存在，但最近 5 小时没用过，下次请求时开始计时">未开始（0%）</span>`;
     return `<span class="muted">—</span>`;
   }
@@ -553,7 +580,7 @@
         const box = details.querySelector(".ranks");
         box.textContent = "正在读取…";
         try {
-          const resp = await fetch(stateURL + "?decision_id=" + encodeURIComponent(d.id), { headers: authHeaders(), cache: "no-store" });
+          const resp = await managementFetch(stateURL + "?decision_id=" + encodeURIComponent(d.id), { cache: "no-store" });
           if (!resp.ok) throw new Error(resp.status === 404 ? "记录已过期" : "HTTP " + resp.status);
           const record = await resp.json();
           const rows = (record.ranking || []).map(r => `<li>${esc(nameOf(r.auth_id))} · 绑定 ${esc(r.load)} · ${rankLabel(r)}${r.priority ? " · 优先级 " + esc(r.priority) : ""}${r.exhausted ? " · 额度耗尽" : ""}</li>`);
@@ -648,8 +675,8 @@
   }
 
   async function manage(action, body) {
-    const response = await fetch(prefix + "/v0/management/codex-reorder/" + action, {
-      method:"POST", headers:authHeaders({"Content-Type":"application/json"}), body:JSON.stringify(body)
+    const response = await managementFetch(prefix + "/v0/management/codex-reorder/" + action, {
+      method:"POST", body:JSON.stringify(body)
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.error || "HTTP " + response.status);
@@ -755,7 +782,6 @@
       "原账号服务不了即改绑，不转回",
       `有效会话 ${esc((data.sessions || []).length)} 个`,
       c.state_path ? `状态文件 ${esc(c.state_path)}` : "状态不保存",
-      c.manage_api_keys ? "也调度配置里的 API Key" : "只调度账号，API Key 交给 CPA",
       warmupChip(c.warmup, data.warmup),
     ].map((t) => `<span class="chip">${t}</span>`).join("");
     $("orderHint").innerHTML = "新会话排序：" + (order.length ? order.map((f, i) => `${RANK_MARK[i] || i + 1} ${esc(FIELD[f] || f)}`).join(" → ") : "（未配置，按最久未分配轮流）") +
@@ -766,7 +792,7 @@
       const attention = accounts.filter(a => !a.order || a.exhausted).length;
       const paused = accounts.filter(a => a.draining).length;
       const exhausted = accounts.filter(a => a.exhausted).length;
-      const idle = accounts.filter(a => UNOPENED.includes(a.weekly_state)).length;
+      const idle = accounts.filter(a => !a.warmup_pending && UNOPENED.includes(a.weekly_state)).length;
       const next = accounts.find(a => a.order === 1);
       const recent = history.find(d => d.kind === "rebind");
       $("overview").innerHTML = `<div><small>可分配账号</small><strong class="number">${available}</strong><small>未开窗 ${idle} · 绑定 ${(data.sessions||[]).length}</small></div>
@@ -806,17 +832,68 @@
   let previewSeq = 0;
   let savedNote = "";
 
-  function authHeaders(extra) {
-    return Object.assign({ Authorization: "Bearer " + (sessionStorage.getItem(KEY_STORAGE) || "") }, extra || {});
+  let managementKey = "";
+  let session = 0;
+  function updateKey(value) {
+    session++;
+    managementKey = value;
+    try {
+      if (value) sessionStorage.setItem(KEY_STORAGE, value);
+      else sessionStorage.removeItem(KEY_STORAGE);
+    } catch {
+      storageUnavailable();
+    }
+  }
+
+  function storageUnavailable() {
+    notice.hidden = false;
+    notice.textContent = "浏览器存储不可用，管理密钥仅在本页内存中使用。刷新后请重新连接。";
+  }
+
+  // Only the management HTTP status affects this session. A nested 401 from
+  // an account's upstream is data inside a successful api-call response.
+  async function managementFetch(url, options = {}) {
+    if (!managementKey) throw new Error("请先连接 CPA");
+    const current = session;
+    const headers = { Authorization: "Bearer " + managementKey, ...options.headers };
+    if (options.body) headers["Content-Type"] = "application/json";
+    const resp = await fetch(url, { ...options, headers, redirect: "error" });
+    if (current !== session) throw new Error("连接已变更");
+    if (resp.status === 401 || resp.status === 403) {
+      const message = resp.status === 401 ? "管理鉴权失败（401），请重新输入管理密钥" :
+        "管理访问被拒绝（403），请检查访问权限或临时限制后重新连接";
+      updateKey("");
+      clearTimeout(timer);
+      loadSerial++;
+      loading = false;
+      $("connect").hidden = false;
+      $("disconnect").hidden = true;
+      $("status").textContent = message;
+      throw new Error(message);
+    }
+    return resp;
+  }
+
+  async function checkConfigResponse(resp) {
+    if (resp.ok) return;
+    const data = await resp.json().catch(() => null);
+    if (resp.status === 404 && data?.error === "not_found") {
+      throw new Error("CPA 配置中找不到本插件的配置节点，请检查 plugins.configs");
+    }
+    if ([404,405].includes(resp.status)) {
+      throw new Error("当前入口无法访问 CPA v8 插件配置接口（HTTP " + resp.status + "），请从 CPA 原生地址打开或检查反向代理");
+    }
+    throw new Error(data?.message || data?.error || "配置请求失败，HTTP " + resp.status);
   }
 
   // Bind each editor to the file revision at edit start, not at save time.
   // Never fetch or write the full CPA configuration.
   const revisions = new Map();
   async function beginEdit(kind) {
-    const resp = await fetch(configURL,{headers:authHeaders(),cache:"no-store"});
+    const resp = await managementFetch(configURL,{cache:"no-store"});
     const tag = resp.headers.get("ETag");
-    if (!resp.ok || !tag || tag.startsWith("W/")) throw new Error("无法获取 CPA v8 配置版本，请检查管理权限及 CPA 版本（至少 8.0.44）");
+    await checkConfigResponse(resp);
+    if (!tag || tag.startsWith("W/")) throw new Error("配置响应缺少强 ETag，请检查反向代理是否原样转发 ETag 和 If-Match");
     const value = await resp.json();
     if (!value || typeof value!=="object" || Array.isArray(value)) throw new Error("插件配置不是对象");
     revisions.set(kind,{tag,value});
@@ -830,8 +907,8 @@
     const plans=patch.plan_multipliers;
     const replace=plans && Object.keys(value.plan_multipliers||{}).some(k=>!Object.hasOwn(plans,k));
     const next={...value,...patch};
-    const resp=await fetch(configURL,{
-      method:replace?"PUT":"PATCH", headers:authHeaders({"Content-Type":"application/json","If-Match":tag}),
+    const resp=await managementFetch(configURL,{
+      method:replace?"PUT":"PATCH", headers:{"Content-Type":"application/json","If-Match":tag},
       body:JSON.stringify(replace?next:patch)
     });
     if (resp.status===409 || resp.status===412) {
@@ -839,10 +916,7 @@
       await load(true);
       throw new Error("配置已被其他操作修改，未覆盖。请收起并重新打开编辑器后再修改。");
     }
-    if (!resp.ok) {
-      const data=await resp.json().catch(()=>({}));
-      throw new Error(data.message||data.error||"HTTP "+resp.status);
-    }
+    await checkConfigResponse(resp);
     revisions.delete(kind);
     const newTag=resp.headers.get("ETag");
     if (newTag) revisions.set(kind,{tag:newTag,value:next});
@@ -980,7 +1054,7 @@
     const seq = ++previewSeq;
     const body = draftBody(draft);
     try {
-      const resp = await fetch(previewURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body), cache: "no-store" });
+      const resp = await managementFetch(previewURL, { method: "POST", body: JSON.stringify(body), cache: "no-store" });
       const data = await resp.json().catch(() => ({}));
       if (seq !== previewSeq || !draft) return;
       if (!resp.ok) {
@@ -1027,6 +1101,7 @@
       for (let i = 0; i < 30; i++) {
         await new Promise((r) => setTimeout(r, 500));
         await load(true);
+        if (!managementKey) return;
         if (last && sameConfig(last.config, body)) {
           savedNote = "已保存并生效（" + new Date().toLocaleTimeString() + "）";
           if (draft) { draft = draftFromConfig(last.config); renderEditor(); }
@@ -1217,7 +1292,7 @@
     if (!Number.isInteger(Number(d.maxPerAccount)) || Number(d.maxPerAccount) < 1) return { error: "每个号每天最多次数要填不小于 1 的整数" };
     const levels = levelsFor(d.model), effort = String(d.effort).trim().toLowerCase();
     if (levels && effort && !levels.includes(effort)) return { error: `${String(d.model).trim()} 不支持思考强度 ${effort}（可选 ${levels.join(" / ")}），CPA 会拒绝这个请求` };
-    const resp = await fetch(previewURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(warmupBody(d)), cache: "no-store" });
+    const resp = await managementFetch(previewURL, { method: "POST", body: JSON.stringify(warmupBody(d)), cache: "no-store" });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) return { error: "配置检查未通过：" + (data.error || "HTTP " + resp.status) };
     return { view: data.config.warmup };
@@ -1348,6 +1423,7 @@
       for (let i = 0; i < 30; i++) {
         await sleep(500);
         await load(true);
+        if (!managementKey) return;
         if (last && sameWarmup(last.config.warmup, res.view)) {
           wsavedNote = "已保存并生效（" + new Date().toLocaleTimeString() + "）";
           if (wdraft) { wdraft = warmupDraftFrom(last.config.warmup); renderWarmupEditor(); }
@@ -1427,68 +1503,96 @@
     document.querySelectorAll("button[data-probe]").forEach((b) => { b.disabled = on; });
   }
 
-  async function queryOne(plan, t) {
+  // The outer HTTP response belongs to CPA. Only attribute a valid upstream
+  // result or an explicit credential error to the account via /probe.
+  async function queryOne(plan, t, current) {
     const started = performance.now();
-    const result = { auth_id: t.auth_id };
+    const header = { Authorization: "Bearer $TOKEN$", "Content-Type": "application/json", "User-Agent": plan.user_agent };
+    if (t.account_id) header["Chatgpt-Account-Id"] = t.account_id;
+    let resp, text;
     try {
-      const header = { Authorization: "Bearer $TOKEN$", "Content-Type": "application/json", "User-Agent": plan.user_agent };
-      if (t.account_id) header["Chatgpt-Account-Id"] = t.account_id;
-      const resp = await fetch(apiCallURL, {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
+      resp = await managementFetch(apiCallURL, {
+        method: "POST", signal: AbortSignal.timeout(65000),
         body: JSON.stringify({ auth_index: t.auth_index, method: "GET", url: plan.url, header }),
       });
-      const text = await resp.text();
-      if (!resp.ok) {
-        result.error = `CPA api-call HTTP ${resp.status}: ${text.slice(0, 160)}`;
-      } else {
-        const j = JSON.parse(text);
-        result.status_code = j.status_code;
-        result.body = j.body || "";
-      }
+      if (resp.status >= 500) return { transient: "CPA 额度查询暂时失败（HTTP " + resp.status + "）" };
+      if (resp.status === 200 || resp.status === 400) text = await resp.text();
     } catch (e) {
-      result.error = e.message || String(e);
+      if (current !== session) throw e;
+      return { transient: "额度查询连接失败或超时" };
     }
-    result.elapsed_ms = Math.round(performance.now() - started);
-    const resp = await fetch(probeURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(result) });
-    const out = await resp.json().catch(() => ({}));
-    return resp.ok && out.ok ? null : (out.error || "HTTP " + resp.status);
+    if (current !== session) throw new Error("连接已变更");
+    const result = { auth_id: t.auth_id, elapsed_ms: Math.round(performance.now() - started) };
+    let data;
+    if (text) {
+      try { data = JSON.parse(text); }
+      catch { throw new Error("CPA 额度查询未返回 JSON，请检查管理入口"); }
+    }
+    if (resp.status === 200) {
+      if (!Number.isInteger(data?.status_code) || data.status_code < 100 || data.status_code > 599 || typeof data.body !== "string") {
+        throw new Error("CPA 额度查询响应格式异常，请检查管理入口");
+      }
+      result.status_code = data.status_code;
+      result.body = data.body;
+    } else if (resp.status === 400 && ["auth credential not found for auth_index", "auth token not found", "auth token refresh failed"].includes(data?.error)) {
+      result.error = "CPA 无法取得该账号的访问令牌";
+    } else if (resp.status === 404 || resp.status === 405) {
+      throw new Error("当前入口无法访问 CPA v8 额度查询接口（HTTP " + resp.status + "），请从 CPA 原生地址打开或检查反向代理");
+    } else if (resp.status === 429) {
+      throw new Error("CPA 管理接口限流（HTTP 429），请稍后再试");
+    } else {
+      throw new Error("CPA 额度查询请求失败（HTTP " + resp.status + "）");
+    }
+    const saved = await managementFetch(probeURL, { method: "POST", body: JSON.stringify(result) });
+    const out = await saved.json().catch(() => null);
+    if (saved.status === 400 && out?.error === "not a Codex account credential known to CPA") return { error: "账号已移除或不可用" };
+    if (!saved.ok || typeof out?.ok !== "boolean") throw new Error("提交额度查询结果失败（HTTP " + saved.status + "）");
+    return { error: out.ok ? "" : out.error || "额度解析失败" };
   }
 
   async function runProbe(onlyID) {
-    if (probing || !sessionStorage.getItem(KEY_STORAGE)) return;
+    if (probing || !managementKey) return;
+    const current = session;
     setProbing(true);
-    const log = $("probeLog");
+    const log = $("probeLog"), status = $("probeStatus");
     log.hidden = true;
     log.innerHTML = "";
+    const failures = [];
+    let streak = 0, remaining = 0, success = 0;
     try {
-      $("probeStatus").textContent = "正在读取要查询的账号…";
-      const resp = await fetch(probeTargetsURL + (onlyID ? "?auth_id=" + encodeURIComponent(onlyID) : ""), { headers: authHeaders(), cache: "no-store" });
+      status.textContent = "正在读取要查询的账号…";
+      const resp = await managementFetch(probeTargetsURL + (onlyID ? "?auth_id=" + encodeURIComponent(onlyID) : ""), { cache: "no-store" });
       if (!resp.ok) throw new Error("读取查询目标失败：HTTP " + resp.status);
       const plan = await resp.json();
       if (plan.host_error) throw new Error("读取 CPA 账号列表失败：" + plan.host_error);
-      const todo = (plan.targets || []).filter((t) => !t.skip);
+      if (!Array.isArray(plan.targets)) throw new Error("查询目标格式异常，请检查管理入口");
+      const todo = plan.targets.filter(t => !t.skip);
+      remaining = todo.length;
       const skipped = {};
-      for (const t of plan.targets || []) if (t.skip) skipped[t.skip] = (skipped[t.skip] || 0) + 1;
-      const failures = [];
-      for (let i = 0; i < todo.length; i++) {
-        if (i > 0) await sleep(plan.interval_ms || 2000);
-        $("probeStatus").textContent = `正在查询 ${i + 1}/${todo.length}：${todo[i].name}`;
-        const err = await queryOne(plan, todo[i]);
-        if (err) failures.push(`${todo[i].name}：${err}`);
+      for (const t of plan.targets) if (t.skip) skipped[t.skip] = (skipped[t.skip] || 0) + 1;
+      for (const t of todo) {
+        if (remaining < todo.length) await sleep(plan.interval_ms || 2000);
+        if (current !== session) throw new Error("连接已变更");
+        remaining--;
+        status.textContent = `正在查询 ${todo.length - remaining}/${todo.length}：${t.name}`;
+        const { error, transient } = await queryOne(plan, t, current);
+        if (error || transient) failures.push(`${t.name}：${error || transient}`);
+        else success++;
+        streak = transient ? streak + 1 : 0;
+        if (streak >= 3) throw new Error("连续 3 次网络或网关异常，请稍后重试");
       }
       const skipText = Object.entries(skipped).map(([k, n]) => `${n} 个${SKIP[k] || k}`).join("，");
-      $("probeStatus").textContent = `额度查询完成：成功 ${todo.length - failures.length}，失败 ${failures.length}` +
+      status.textContent = `额度查询完成：成功 ${success}，失败 ${failures.length}` +
         (skipText ? `；跳过 ${skipText}` : "") + `（${new Date().toLocaleTimeString()}）`;
+    } catch (e) {
+      status.innerHTML = `<span class="err">查询已停止：${esc(e.message)}。已成功 ${success}，剩余 ${remaining} 个未查询</span>`;
+    } finally {
       if (failures.length) {
-        log.innerHTML = failures.map((f) => `<li class="err">${esc(f)}</li>`).join("");
+        log.innerHTML = failures.map(f => `<li class="err">${esc(f)}</li>`).join("");
         log.hidden = false;
       }
-    } catch (e) {
-      $("probeStatus").innerHTML = `<span class="err">${esc(e.message || String(e))}</span>`;
-    } finally {
       setProbing(false);
-      load(true);
+      if (current === session) load(true);
     }
   }
 
@@ -1500,14 +1604,25 @@
   let batchSubmitting = false;
   let batchError = "";
 
+  function warmupName(id) {
+    const name = nameOf(id);
+    const duplicate = last?.accounts?.some(a => a.id !== id && (a.email || a.label || a.name || a.id) === name);
+    if (!duplicate) return name;
+    return id.includes(name) ? id : name + " · " + id;
+  }
+
   function renderBatch(batch) {
     $("warmupAll").disabled = !last || !!last.host_error || batchSubmitting || !!batch?.running;
     const status = $("batchStatus");
     const results = $("batchResults");
     const items = (batch?.items || []).map(item => {
-      if (item.status !== "sent") return item;
+      if (item.status !== "sent" && item.status !== "opened") return item;
       const a=last?.accounts?.find(a=>a.id===item.auth_id);
-      if (a?.warmup_last_result==="confirmed") return {...item,status:"opened",detail:"额度已确认"};
+      if (hasWeeklyWindow(a) && (item.status === "opened" || a.warmup_last_result === "confirmed"))
+        return {...item,status:"opened",detail:"额度已确认"};
+      if (a?.warmup_pending) return {...item,status:"sent"};
+      if (item.status === "opened" || a?.warmup_last_result === "confirmed")
+        return {...item,status:"unconfirmed",detail:"当前没有计时中的周窗口，请查询额度"};
       if (a?.warmup_last_result==="not_opened") return {...item,status:"unconfirmed",detail:"三分钟内未确认开窗，请查询额度"};
       return item;
     });
@@ -1519,7 +1634,7 @@
     const message = [batchError, items.length ?
       `开窗任务${batch.running ? `进行中 ${total}/${items.length}` : "完成"} · 已开窗 ${count.opened} · 待确认 ${count.sent} · 未确认 ${count.unconfirmed} · 跳过 ${count.skipped} · 失败 ${count.failed}` : ""].filter(Boolean).join(" · ");
     if (status.textContent !== message) status.textContent = message;
-    const list = items.map(item => `<li>${esc(nameOf(item.auth_id))} · ${esc(BATCH_STATUS[item.status] || item.status)}${item.detail ? " · " + esc(item.detail) : ""}</li>`).join("");
+    const list = items.map(item => `<li>${esc(warmupName(item.auth_id))} · ${esc(BATCH_STATUS[item.status] || item.status)}${item.detail ? " · " + esc(item.detail) : ""}</li>`).join("");
     if ($("batchResultList").innerHTML !== list) $("batchResultList").innerHTML = list;
   }
 
@@ -1537,7 +1652,7 @@
     $("batchHint").textContent = targets.length ?
       "执行前会逐个复查额度。确认未开窗后会发送一个请求，消耗少量额度，周重置时间也会集中在相近时段。" :
       "当前没有可用的未开窗账号。对于无数据的账号，可以先刷新额度。";
-    $("batchTargetList").innerHTML = targets.map(a => `<li><label><input type="checkbox" value="${esc(a.id)}" checked>${esc(nameOf(a.id))}</label></li>`).join("");
+    $("batchTargetList").innerHTML = targets.map(a => `<li><label><input type="checkbox" value="${esc(a.id)}" checked>${esc(warmupName(a.id))}</label></li>`).join("");
     updateBatchCount();
     $("batchDialog").showModal();
   });
@@ -1554,9 +1669,13 @@
     $("batchResults").open = true;
     renderBatch(last?.warmup_batch);
     try {
-      const resp = await fetch(batchURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ auth_ids: ids }) });
+      const resp = await managementFetch(batchURL, { method: "POST", body: JSON.stringify({ auth_ids: ids }) });
       const out = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(out.error || "HTTP " + resp.status);
+      if (!probing) {
+        $("probeStatus").textContent = "";
+        $("probeLog").hidden = true;
+      }
     } catch (e) {
       batchError = "批量开窗提交失败：" + (e.message || String(e));
     } finally {
@@ -1567,10 +1686,10 @@
   });
 
   async function openNow(id) {
-    const name = nameOf(id);
+    const name = warmupName(id);
     if (!confirm(`向 ${name} 发一个极简请求，让它的周额度开始计时？\n会消耗极少额度；执行前会先复查额度。`)) return;
     try {
-      const resp = await fetch(warmupURL, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ auth_id: id }) });
+      const resp = await managementFetch(warmupURL, { method: "POST", body: JSON.stringify({ auth_id: id }) });
       const out = await resp.json().catch(() => ({}));
       $("probeStatus").innerHTML = resp.ok
         ? `已排队：${esc(name)} 正在复查额度，请查看逐号结果（${esc(new Date().toLocaleTimeString())}）`
@@ -1581,24 +1700,29 @@
     load(true);
   }
 
-  // load fetches the state. Background refreshes are skipped while the tab is
-  // hidden or a previous refresh is still running, so an idle or slow dashboard
-  // costs CPA nothing extra.
+  // Schedule from completion so a slow or failed request never queues a poll.
   let loading = false;
   let loadSerial = 0;
-  async function load(force) {
-    const key = sessionStorage.getItem(KEY_STORAGE) || "";
-    if (!key) { $("status").textContent = "未连接"; return; }
-    if (!force && (document.hidden || loading)) return;
+  let delay = 5000;
+  function schedule() {
+    clearTimeout(timer);
+    if (managementKey && !paused && !document.hidden && !loading) {
+      timer = setTimeout(() => load(), delay);
+    }
+  }
+
+  async function load(force = false) {
+    if (!managementKey || (!force && (paused || document.hidden || loading))) return;
+    clearTimeout(timer);
     loading = true;
     const serial = ++loadSerial;
     try {
-      const resp = await fetch(stateURL + "?view=dashboard&after=" + encodeURIComponent(historyCursor), { headers: { Authorization: "Bearer " + key }, cache: "no-store" });
+      const resp = await managementFetch(stateURL + "?view=dashboard&after=" + encodeURIComponent(historyCursor), { cache: "no-store", signal: AbortSignal.timeout(30000) });
       if (serial !== loadSerial) return;
-      if (resp.status === 401 || resp.status === 403) {
-        $("connect").hidden = false;
-        $("status").innerHTML = `<span class="err">管理密钥无效</span>`;
-        return;
+      if (resp.status === 404 || resp.status === 405) {
+        paused = true;
+        $("toggle").textContent = "继续刷新";
+        throw new Error("当前入口无法访问插件状态接口，请从 CPA 原生地址打开（HTTP " + resp.status + "）");
       }
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const data = await resp.json();
@@ -1606,43 +1730,48 @@
       last = data;
       acceptHistory(data);
       render(data);
+      delay = 5000;
       $("connect").hidden = true;
       $("disconnect").hidden = false;
       $("status").textContent = "更新于 " + new Date().toLocaleTimeString();
     } catch (e) {
       if (serial !== loadSerial) return;
-      $("status").innerHTML = `<span class="err">加载失败：${esc(e.message)}</span>`;
+      delay = Math.min(delay * 2, 60000);
+      $("status").textContent = "加载失败：" + e.message + (paused ? "" : "，" + delay/1000 + " 秒后重试");
     } finally {
-      if (serial === loadSerial) loading = false;
+      if (serial === loadSerial) {
+        loading = false;
+        schedule();
+      }
     }
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !paused) load();
+    if (document.hidden) clearTimeout(timer);
+    else if (delay === 5000) load();
+    else schedule();
   });
-
-  function schedule() {
-    clearInterval(timer);
-    if (!paused) timer = setInterval(load, 5000);
-  }
 
   $("connect").addEventListener("submit", (e) => {
     e.preventDefault();
     const v = $("key").value.trim();
-    if (v) sessionStorage.setItem(KEY_STORAGE, v);
+    if (!v) return;
+    updateKey(v);
     $("key").value = "";
+    delay = 5000;
     load(true);
-    schedule();
   });
   $("disconnect").addEventListener("click", () => {
-    sessionStorage.removeItem(KEY_STORAGE);
+    updateKey("");
     location.reload();
   });
   $("toggle").addEventListener("click", () => {
     paused = !paused;
     $("toggle").textContent = paused ? "继续刷新" : "暂停刷新";
-    schedule();
+    if (paused) clearTimeout(timer);
+    else load();
   });
+
   $("accounts").addEventListener("click", (e) => {
     const drain = e.target.closest("[data-drain]");
     if (drain) return void toggleDrain(drain.dataset.drain);
@@ -1659,8 +1788,9 @@
     if (keyboardButton) $("accounts").querySelector(`[data-expand="${CSS.escape(id)}"]`)?.focus({preventScroll:true});
   });
 
-  if (sessionStorage.getItem(KEY_STORAGE)) { load(); }
-  schedule();
+  try { managementKey = sessionStorage.getItem(KEY_STORAGE) || ""; }
+  catch { storageUnavailable(); }
+  if (managementKey) load();
 })();
 </script>
 </body>

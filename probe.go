@@ -65,9 +65,6 @@ func buildProbeTargets(onlyID string) probeTargetsResponse {
 		if onlyID != "" && id != onlyID {
 			continue
 		}
-		if strings.Contains(strings.ToLower(id), ":apikey:") {
-			continue
-		}
 		name := entry.Email
 		if name == "" {
 			name = entry.Label

@@ -112,6 +112,9 @@ type ProbeResult struct {
 	// NoShort: the response lists both window slots and neither is a short (5h)
 	// window, so the account has no 5h limit (weekly-only plan).
 	NoShort bool
+	// Minimum delay after a send before a zero-percent probe can distinguish
+	// a running window from the placeholder seen during preflight.
+	RecheckAfter time.Duration
 }
 
 // probeIdleSkew is the tolerance for recognising a placeholder reset.
@@ -176,6 +179,13 @@ func ParseUsageResponse(body []byte, observedAt time.Time) (ProbeResult, error) 
 				d := reset.Sub(observedAt.Add(windowLen))
 				idle = d <= probeIdleSkewAt && d >= -probeIdleSkewAt
 			}
+		}
+		if idle {
+			skew := probeIdleSkewAt
+			if uw.ResetAfter != nil {
+				skew = probeIdleSkewAfter
+			}
+			out.RecheckAfter = max(out.RecheckAfter, skew+2*time.Second)
 		}
 		w := &Window{UsedPercent: *uw.UsedPercent, WindowMinutes: int(uw.Seconds / 60), ResetAt: reset.UTC(), ObservedAt: observedAt}
 		found = true

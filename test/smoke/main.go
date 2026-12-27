@@ -5,7 +5,7 @@
 //
 //	go run ./test/smoke -cpa test/smoke/run/cpa -plugin test/smoke/run/plugins/codex-reorder.so
 //
-// The mock upstream exposes three API keys whose weekly windows expire at
+// The mock upstream serves three simulated file accounts whose weekly windows expire at
 // different times:
 //
 //	k-a  weekly resets in 20h (opened earlier)
@@ -40,7 +40,7 @@ import (
 const (
 	clientKey = "smoke-client"
 	mgmtKey   = "smoke-mgmt"
-	model     = "gpt-5.5"
+	model     = "gpt-5.6-sol"
 	// smokeComment must survive saving the plugin config through CPA's management API.
 	smokeComment = "smoke: comment kept across management saves"
 )
@@ -123,7 +123,14 @@ func main() {
 			known++
 		}
 	}
-	check(known == 3, "all 3 accounts have weekly quota data (got %d)", known)
+	check(known == 3 && len(st.Accounts) == 3, "all 3 accounts have weekly quota data (got %d)", known)
+	// A separate API-key-only model must stay with CPA even when accounts exist.
+	before := len(st.Decisions)
+	served := sendModel(cpaURL, mock, "conv-key", "key-only")
+	time.Sleep(300 * time.Millisecond)
+	afterKey := state(cpaURL)
+	check(served == "native-key" && len(afterKey.Accounts) == 3 && len(afterKey.Sessions) == 4 && len(afterKey.Decisions) == before,
+		"CPA serves the API-key model without Reorder state (served by %q, accounts %d)", served, len(afterKey.Accounts))
 	if *quick {
 		if failures > 0 {
 			must(fmt.Errorf("%d check(s) failed; CPA log: %s", failures, filepath.Join(runAbs, "cpa.log")))
@@ -268,30 +275,6 @@ func main() {
 		check(failedOver != "" && failedOver != bound && stays == failedOver && rebound,
 			"a 502 on the bound key rebinds the session, which then stays on the new key (%s: %s -> %s, then %s, rebind logged=%t)", other, bound, failedOver, stays, rebound)
 	}
-
-	// 11. With manage_api_keys off (the default), config API keys are left to CPA:
-	// requests are still served, by CPA's own session affinity, and the plugin
-	// records nothing for them.
-	status, body = do(http.MethodPatch, cpaURL+"/v8/management/config/plugins/configs/codex-reorder", mgmtKey, `{"manage_api_keys":false}`)
-	keysOff := false
-	for deadline := time.Now().Add(15 * time.Second); status == http.StatusOK && time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
-		if !state(cpaURL).Config.ManageAPIKeys {
-			keysOff = true
-			break
-		}
-	}
-	const cpaNewBinding = "session-affinity: cache miss, new binding"
-	before := len(state(cpaURL).Decisions)
-	cpaLog, _ = os.ReadFile(filepath.Join(runAbs, "cpa.log"))
-	boundBefore := strings.Count(string(cpaLog), cpaNewBinding)
-	served := send(cpaURL, mock, "conv-keys-off")
-	time.Sleep(500 * time.Millisecond)
-	cpaLog, _ = os.ReadFile(filepath.Join(runAbs, "cpa.log"))
-	cpaBound := strings.Count(string(cpaLog), cpaNewBinding) - boundBefore
-	// CPA's own round-robin may first try the exhausted k-a (it lost that cooldown
-	// in the restart above) and then bind again, so count at least one binding.
-	check(keysOff && served != "" && len(state(cpaURL).Decisions) == before && cpaBound >= 1,
-		"with manage_api_keys off, API keys are scheduled by CPA itself (patch HTTP %d %s, served by %q, CPA bindings %d)", status, body, served, cpaBound)
 
 	// 12. Quota query, the way the dashboard runs it: the plugin lists the account
 	// (without its token), CPA's api-call fills in the token and sends the query,
@@ -572,7 +555,7 @@ func (m *mockUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Set("Content-Type", "text/event-stream")
 	fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_%d\",\"object\":\"response\",\"status\":\"completed\",\"model\":%q,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok from %s\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
-		time.Now().UnixNano(), model, key)
+		time.Now().UnixNano(), payload.Model, key)
 	m.last <- servedRequest{key: key, conv: payload.PromptCacheKey, status: http.StatusOK}
 }
 
@@ -650,6 +633,34 @@ func prepareRunDir(runDir, pluginSO, mockURL string, port int) error {
 			return err
 		}
 	}
+	// Only the test provider can point simulated OAuth credentials at the mock.
+	cc, err := exec.Command("go", "env", "CC").Output()
+	if err != nil {
+		return err
+	}
+	args := strings.Fields(string(cc))
+	flags := []string{"-shared"}
+	switch runtime.GOOS {
+	case "linux":
+		flags = append(flags, "-fPIC")
+	case "darwin":
+		flags = []string{"-dynamiclib"}
+	}
+	flags = append(flags, "-DMOCK_PORT="+strings.TrimPrefix(mockURL, "http://127.0.0.1:"), "test/smoke/testdata/mock-auth.c", "-o", filepath.Join(runDir, "plugins", "mock-auth"+filepath.Ext(pluginSO)))
+	cmd := exec.Command(args[0], append(args[1:], flags...)...)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("build smoke provider: %w: %s", err, output)
+	}
+	for _, id := range []string{"k-a", "k-b", "k-c"} {
+		prefix := ""
+		if id == "k-c" {
+			prefix = "pc"
+		}
+		raw := fmt.Sprintf(`{"type":"codex","prefix":%q,"priority":9,"access_token":%q,"email":%q,"plan_type":"team","disabled":false}`, prefix, id, id+"@example.com")
+		if err := os.WriteFile(filepath.Join(runDir, "auths", id+".json"), []byte(raw), 0600); err != nil {
+			return err
+		}
+	}
 	cfg := fmt.Sprintf(`config-version: 8
 server:
   host: "127.0.0.1"
@@ -672,13 +683,13 @@ plugins:
   enabled: true
   dir: %q
   configs:
+    mock-auth:
+      enabled: true
     codex-reorder:
       # %s
       enabled: true
       priority: 10
       order: [priority, sessions, unopened_first, urgency]
-      # The mock accounts are config API keys, which the plugin leaves to CPA by default.
-      manage_api_keys: true
       urgency_minutes_per_percent: 1
       session_ttl: "30m"
       state_path: %q
@@ -689,15 +700,13 @@ api-keys:
   codex:
     - name: "mock"
       base-url: %q
+      priority: 3
       models:
-        - name: %q
+        - name: "key-only"
       keys:
-        - api-key: "k-a"
-        - api-key: "k-b"
-        - api-key: "k-c"
-          prefix: "pc"
+        - api-key: "native-key"
 `, port, mgmtKey, clientKey, filepath.Join(runDir, "auths"), filepath.Join(runDir, "plugins"),
-		smokeComment, filepath.Join(runDir, "codex-reorder-state.json"), mockURL+mockUsagePath, port, mockURL, model)
+		smokeComment, filepath.Join(runDir, "codex-reorder-state.json"), mockURL+mockUsagePath, port, mockURL)
 	return os.WriteFile(filepath.Join(runDir, "config.yaml"), []byte(cfg), 0o600)
 }
 
@@ -710,12 +719,16 @@ func waitReady(base string) {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				return
+				// CPA can expose management routes before the model catalog is ready.
+				models := get(base+"/v1/models", clientKey)
+				if strings.Contains(models, `"pc/`+model+`"`) && strings.Contains(models, `"key-only"`) {
+					return
+				}
 			}
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	must(errors.New("CPA did not become ready (plugin state route unavailable); see cpa.log"))
+	must(errors.New("CPA did not become ready (check plugin state and model catalog); see cpa.log"))
 }
 
 // ---- client helpers ----
@@ -780,7 +793,6 @@ type stateDoc struct {
 	Config struct {
 		Order                    []string `json:"order"`
 		UrgencyMinutesPerPercent float64  `json:"urgency_minutes_per_percent"`
-		ManageAPIKeys            bool     `json:"manage_api_keys"`
 	} `json:"config"`
 	Sessions  []json.RawMessage `json:"sessions"`
 	Decisions []struct {
@@ -1043,7 +1055,7 @@ func runWarmupCheck(cpaURL, runAbs string, mock *mockUpstream) (bool, string) {
 	mock.mu.Unlock()
 
 	status, body := do(http.MethodPatch, cpaURL+"/v8/management/config/plugins/configs/codex-reorder", mgmtKey,
-		`{"order":["priority","sessions","unopened_first","urgency"],"manage_api_keys":true,"warmup_enabled":true,"warmup_model":"`+model+`","warmup_reasoning_effort":"low",`+
+		`{"order":["priority","sessions","unopened_first","urgency"],"warmup_enabled":true,"warmup_model":"`+model+`","warmup_reasoning_effort":"low",`+
 			`"warmup_hours":"00:00-24:00","warmup_delay":"1s","warmup_spacing":"0s","warmup_check_interval":"1s"}`)
 	if status != http.StatusOK {
 		return false, fmt.Sprintf("config patch HTTP %d %s", status, body)
@@ -1075,8 +1087,8 @@ func runWarmupCheck(cpaURL, runAbs string, mock *mockUpstream) (bool, string) {
 	}
 	w := seen[0]
 	promptKnown := warmupPrompt.MatchString(w.input)
-	// CPA drops reasoning effort for models without thinking metadata (the mock
-	// model is config-defined); that the plugin sets it is covered by a unit test.
+	// CPA may drop reasoning effort based on model metadata.
+	// The request from the plugin is covered by a unit test.
 	if w.model != model || (w.effort != "" && w.effort != "low") || !promptKnown {
 		return false, fmt.Sprintf("warmup request %+v", w)
 	}

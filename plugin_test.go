@@ -509,12 +509,53 @@ func TestAPIKeysAreLeftToCPA(t *testing.T) {
 		}
 	}
 
-	// manage_api_keys: true schedules keys like accounts.
-	cfg := engine.Config()
-	cfg.ManageAPIKeys = true
+	// Even a legacy opt-in cannot enable key scheduling.
+	cfg, err := reorder.WithOverrides(engine.Config(), []byte("manage_api_keys: true"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	engine.SetConfig(cfg)
-	if resp := pickWith("keys-managed", apiKeyCandidate("codex:apikey:k1", 3), apiKeyCandidate("codex:apikey:k2", 3)); !resp.Handled {
-		t.Fatalf("managed keys: %+v", resp)
+	if resp := pickWith("legacy", apiKeyCandidate("codex:apikey:k1", 3)); resp.Handled {
+		t.Fatal(resp)
+	}
+}
+
+func TestUpstreamKeysExcludedFromManagement(t *testing.T) {
+	const key = "codex:apikey:abc123"
+	resetPlugin(t, []pluginapi.HostAuthFileEntry{
+		{ID: "oauth.json", Provider: "codex", AuthIndex: "1", Priority: 9},
+		{ID: "codex-pat-a.json", Provider: "codex", AuthIndex: "2", AccountType: "pat", Priority: 9},
+		{ID: key, Provider: "codex", Label: "codex-apikey", AuthIndex: "3", Priority: 3},
+		{ID: "other-key", Type: "codex", AccountType: "api_key", AuthIndex: "4", Priority: 10},
+	})
+	call(t, pluginabi.MethodUsageHandle, pluginapi.UsageRecord{Provider: "codex", AuthID: "other-key", AuthType: "api_key"})
+	state := buildState(nil)
+	if len(state.Accounts) != 2 || len(warmupAllowed()) != 2 || len(buildProbeTargets("").Targets) != 2 {
+		t.Fatalf("unexpected accounts: %+v", state.Accounts)
+	}
+	for _, a := range state.Accounts {
+		if !strings.HasSuffix(a.ID, ".json") || a.Order == 0 {
+			t.Fatal(a)
+		}
+	}
+	for _, route := range []string{statePath, previewPath, probeTargetsPath} {
+		method := http.MethodGet
+		if route == previewPath {
+			method = http.MethodPost
+		}
+		resp := mgmtCall(t, method, route, "", "{}")
+		if resp.StatusCode != 200 || strings.Contains(string(resp.Body), ":apikey:") || strings.Contains(string(resp.Body), "other-key") || strings.Contains(string(resp.Body), "manage_api_keys") {
+			t.Fatalf("%s: %s", route, resp.Body)
+		}
+	}
+	for _, route := range []string{probePath, drainPath, warmupPath} {
+		resp := mgmtCall(t, http.MethodPost, route, "", `{"auth_id":"codex:apikey:abc123","draining":true,"error":"test"}`)
+		if resp.StatusCode != 400 {
+			t.Fatalf("%s: %d", route, resp.StatusCode)
+		}
+	}
+	if status, _ := queueWarmupBatch([]byte(`{"auth_ids":["codex:apikey:abc123"]}`), http.Header{"Authorization": {"Bearer test"}}); status != 400 {
+		t.Fatal(status)
 	}
 }
 

@@ -6,11 +6,22 @@ func (a *account) pending(now time.Time) bool {
 	return !a.ProvisionalOpenAt.IsZero() && a.ProvisionalOpenAt.Add(pendingTTL).After(now)
 }
 
+// For the first seconds of a new window a zero-percent quota response
+// looks exactly like an idle placeholder. Keep the actual reset supplied by
+// a usage callback. Older windows can still be cleared by a genuine reset.
+func (w *Window) justStarted(at time.Time) bool {
+	if !w.Active(at) {
+		return false
+	}
+	start := w.ResetAt.Add(-time.Duration(w.WindowMinutes) * time.Minute)
+	return !at.After(start.Add(probeIdleSkewAt)) && !at.Before(start.Add(-probeIdleSkewAt))
+}
+
 // A negative observation is data too. Keep its timestamp even after clearing
 // the window so that a late response cannot bring an old window back.
 func (e *Engine) observeWeekly(a *account, w *Window, idle bool, at, now time.Time) bool {
 	if at.Before(a.WeeklyIdleAt) || (a.Weekly != nil && at.Before(a.Weekly.ObservedAt)) ||
-		(idle && (a.lastChatPickAt.After(at) || a.ProvisionalOpenAt.After(at))) {
+		(idle && (a.Weekly.justStarted(at) || a.lastChatPickAt.After(at) || a.ProvisionalOpenAt.After(at))) {
 		return false
 	}
 	if !idle && w == nil {
@@ -46,7 +57,7 @@ func (e *Engine) observeWeekly(a *account, w *Window, idle bool, at, now time.Ti
 }
 
 func (a *account) observeShort(w *Window, status string, at time.Time) bool {
-	if at.Before(a.ShortIdleAt) || (a.Short != nil && at.Before(a.Short.ObservedAt)) {
+	if (status == ShortStateIdle && a.Short.justStarted(at)) || at.Before(a.ShortIdleAt) || (a.Short != nil && at.Before(a.Short.ObservedAt)) {
 		return false
 	}
 	a.ShortStatus = status

@@ -21,9 +21,6 @@ const (
 	warmupPath = "/codex-reorder/warmup"
 	// warmupFirstCheck is the delay of the first check after the workers start.
 	warmupFirstCheck = 15 * time.Second
-	// apiKeyCandidateWindow: with manage_api_keys, config API keys CPA offered
-	// within this window can be opened too (they are not in host.auth.list).
-	apiKeyCandidateWindow = 24 * time.Hour
 )
 
 var warmupWake = make(chan struct{}, 1)
@@ -96,9 +93,7 @@ func executeOpening(stop chan struct{}, job *reorder.WarmupJob, cfg reorder.Conf
 	return status, message
 }
 
-// warmupAllowed lists the accounts CPA would currently use: Codex account
-// credentials that are enabled, available and not cooling down; with
-// manage_api_keys also the config API keys CPA offered recently.
+// warmupAllowed lists available Codex accounts outside cooldown.
 func warmupAllowed() map[string]bool {
 	entries, _, _, err := hostAccounts()
 	if err != nil {
@@ -107,20 +102,10 @@ func warmupAllowed() map[string]bool {
 	now := time.Now()
 	allowed := make(map[string]bool, len(entries))
 	for id, entry := range entries {
-		if strings.Contains(strings.ToLower(id), ":apikey:") {
-			continue
-		}
 		if entry.Disabled || entry.Unavailable || strings.EqualFold(entry.Status, "disabled") || entry.NextRetryAfter.After(now) {
 			continue
 		}
 		allowed[id] = true
-	}
-	if engine.Config().ManageAPIKeys {
-		for _, id := range engine.RecentCandidates(apiKeyCandidateWindow) {
-			if strings.Contains(strings.ToLower(id), ":apikey:") {
-				allowed[id] = true
-			}
-		}
 	}
 	return allowed
 }

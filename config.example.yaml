@@ -47,10 +47,6 @@ plugins:
       # Bindings, quota snapshots and the decision log survive CPA restarts here
       # (relative to CPA's working directory). Empty disables persistence.
       state_path: "codex-reorder-state.json"
-      # By default only account credentials (OAuth / PAT auth files) are
-      # scheduled. Codex API keys from this config file have no Codex quota
-      # windows and stay with CPA's own selection. true schedules them too.
-      manage_api_keys: false
       # How often a "codex-reorder stats" line (counters plus account state) is
       # written to CPA's log, e.g. 15m. off (the default) writes none; pick,
       # window_end, image_usage and the other event lines are written anyway.

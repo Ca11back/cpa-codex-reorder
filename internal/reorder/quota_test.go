@@ -74,13 +74,13 @@ func TestParseConfig(t *testing.T) {
 		t.Fatalf("unexpected config %+v", cfg)
 	}
 	def, err := ParseConfig(nil)
-	if err != nil || strings.Join(def.Order, ",") != "priority,sessions,unopened_first,urgency" || def.UrgencyMinutesPerPercent != 1 || def.SessionTTL != 30*time.Minute || def.ManageAPIKeys {
+	if err != nil || strings.Join(def.Order, ",") != "priority,sessions,unopened_first,urgency" || def.UrgencyMinutesPerPercent != 1 || def.SessionTTL != 30*time.Minute {
 		t.Fatalf("defaults: %+v %v", def, err)
 	}
 	if old, err := ParseConfig([]byte("failover_rebind_after: 2m")); err != nil || len(old.Warnings) != 1 || !strings.Contains(old.Warnings[0], "failover_rebind_after") {
 		t.Fatalf("removed failover_rebind_after: %+v %v", old.Warnings, err)
 	}
-	if keys, err := ParseConfig([]byte("manage_api_keys: true")); err != nil || !keys.ManageAPIKeys {
+	if keys, err := ParseConfig([]byte("manage_api_keys: true\nplan_multipliers: {codex:apikey:old: 2, a.json: 3}")); err != nil || len(keys.PlanMultipliers) != 1 || keys.Multiplier("a.json") != 3 || len(keys.Warnings) != 1 || !strings.Contains(keys.Warnings[0], "manage_api_keys") {
 		t.Fatalf("manage_api_keys: %+v %v", keys, err)
 	}
 	for _, bad := range []string{
