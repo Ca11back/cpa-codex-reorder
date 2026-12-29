@@ -925,3 +925,33 @@ func TestDashboardHistoryCursorAndDecisionDetails(t *testing.T) {
 		t.Fatal("default API lost its ranking")
 	}
 }
+
+func TestStandaloneSearchIdentification(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, provider, model, id, session, source string
+		want                                             bool
+	}{
+		{"current CPA", "", "codex", "m", "thread", "", "", true},
+		{"explicit", "/v1/alpha/search", "codex", "m", "thread", "codex:child", "", true},
+		{"direct without ID", "/backend-api/codex/alpha/search", "codex", "", "", "", "", true},
+		{"responses", "/v1/responses", "codex", "m", "thread", "", "", false},
+		{"other search", "/muse-code/search", "codex", "m", "thread", "", "", false},
+		{"mixed", "", "", "m", "thread", "", "", false},
+		{"live", "", "codex", "", "thread", "", "", false},
+		{"ordinary", "", "codex", "m", "", "", "", false},
+		{"chat", "", "codex", "m", "thread", "codex:chat", "", false},
+		{"callback", "", "codex", "m", "thread", "", internalModelSource, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := pickRequest(tc.provider, tc.session, codexCandidate("A"))
+			req.Model = tc.model
+			req.Options.Headers["x-session-id"] = []string{tc.id}
+			req.Options.Metadata[metaRequestPath] = tc.path
+			req.Options.Metadata[metaSource] = tc.source
+			in, ok := pickInput(req)
+			if !ok || in.Search != tc.want || (in.Search && in.SessionID != tc.id) || (!in.Search && in.SessionID != tc.session) {
+				t.Fatalf("input = %+v", in)
+			}
+		})
+	}
+}

@@ -542,6 +542,7 @@
     new: ["新会话", "b-info"], no_session: ["无会话 ID", "b-muted"], detour: ["临时转移", "b-warn"],
     return: ["回到原账号", "b-ok"], rebind: ["改绑", "b-bad"], promote: ["转为改绑", "b-bad"], pinned: ["前缀模型", "b-info"],
     held: ["无可换账号", "b-warn"], image: ["生图轮询", "b-muted"],
+    search: ["独立搜索", "b-info"], search_rebind: ["搜索改绑", "b-warn"],
   };
 
   let history = [];
@@ -686,7 +687,7 @@
     const a = last?.accounts.find(a => a.id === id);
     if (!a) return;
     const msg = a.draining ? "恢复接收新请求？" :
-      "暂停新分配？已有绑定继续使用。暂停期间不接收新会话、改绑、生图和开窗。如果所有候选都暂停，新请求将失败。";
+      "暂停新分配？已有对话继续使用该账号。独立搜索会在下次请求时换号，之前的搜索引用可能失效。暂停期间不接收新会话、改绑、生图和开窗。如果所有候选都暂停，新请求将失败。";
     if (!confirm(nameOf(id) + " · " + msg + (last.config.state_path ? "" : " 当前未启用状态持久化，重启后失效。"))) return;
     try { await manage("drain", {auth_id:id,draining:!a.draining}); }
     catch (err) { alert(err.message); }
@@ -738,6 +739,7 @@
     $("activity").innerHTML=`<p class="hint">最近 24 小时 · 每 5 分钟汇总 · 首个有流量的时段 ${fmtTime(v.since)} · 不含开窗</p>
       <div class="facts">${fact("调度总数",sum(Object.values(p),n=>n))}${fact("新绑定",p.new||0)}${fact("改绑",p.rebind||0)}
       ${fact("普通会话复用率",sessions ? ((p.sticky||0)*100/sessions).toFixed(1)+"%" : "—")}${fact("上游执行回报",v.usage||0)}</div>
+      ${row("独立搜索",{初次或无绑定:p.search||0,复用:p.search_sticky||0,改绑:p.search_rebind||0},{})}
       ${row("新绑定决胜规则",v.rules,{...FIELD,...DECIDED})}
       ${row("改绑原因",v.moves,{missing:"CPA 未提供原账号",exhausted:"已知额度耗尽",other:"其他"})}
       ${row("上游失败状态码",v.failures,{error:"无状态码"})}

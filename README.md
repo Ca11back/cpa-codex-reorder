@@ -31,7 +31,7 @@
 
 ### 环境要求
 
-- **Reorder v0.7.3 最低支持 CPA v8.0.44**（插件 C ABI 1）。配置保存依赖 [v8.0.31 引入的条件写入](https://github.com/router-for-me/CLIProxyAPI/commit/fa68946ad572f275b210595f63994dfeb9f0fe75)，并发请求的结果归属依赖 [v8.0.44 引入的 `selection_id`](https://github.com/router-for-me/CLIProxyAPI/commit/e5321f535cafa17ca8775b3500938432af5bf27a)。
+- **Reorder v0.7.4 最低支持 CPA v8.0.44**（插件 C ABI 1）。配置保存依赖 [v8.0.31 引入的条件写入](https://github.com/router-for-me/CLIProxyAPI/commit/fa68946ad572f275b210595f63994dfeb9f0fe75)，并发请求的结果归属依赖 [v8.0.44 引入的 `selection_id`](https://github.com/router-for-me/CLIProxyAPI/commit/e5321f535cafa17ca8775b3500938432af5bf27a)。
 - CPA 内置管理 API 只用 v8，不回退旧接口。如果使用自己的反向代理，受保护的管理入口需将插件页面、插件管理请求和以下接口转发到同一 CPA 实例： `/v8/management/requests/api-call` 和 `/v8/management/config/plugins/configs/codex-reorder`，透传 `ETag` 与 `If-Match`；插件自定义的 `/v0/management/codex-reorder/*` 与 `/v0/resource/plugins/*` 保持不变。
 - Linux，Go `1.26+`，以及 cgo 所需的 `gcc`
 
@@ -46,9 +46,9 @@ make build
 ### 部署与启用
 
 1. **停用其他 Codex 调度插件。** CPA 同一时间仅允许一个调度插件生效。若此前安装过类似插件（如 `codex-quota-scheduler`），请将其 `enabled` 设为 `false` 或移除对应的 `.so`。部分调度插件即使不负责调度，仍会监听用量或拦截请求，务必彻底停用。
-2. **放置插件文件。** 将 `dist/codex-reorder.so` 复制到 CPA 插件目录（CPA 优先扫描 `plugins/linux/amd64/`，其次为 `plugins/`）。插件 ID 由文件名决定，`codex-reorder.so` 与 `codex-reorder-v0.7.3.so` 均识别为 `codex-reorder`。`config.yaml` 中未声明其配置时不会加载，因此可以先放文件、后启用。
+2. **放置插件文件。** 将 `dist/codex-reorder.so` 复制到 CPA 插件目录（CPA 优先扫描 `plugins/linux/amd64/`，其次为 `plugins/`）。插件 ID 由文件名决定，`codex-reorder.so` 与 `codex-reorder-v0.7.4.so` 均识别为 `codex-reorder`。`config.yaml` 中未声明其配置时不会加载，因此可以先放文件、后启用。
 3. **合并配置。** 参考 [config.example.yaml](config.example.yaml)，将 `plugins.configs.codex-reorder` 配置段写入 CPA 的 `config.yaml`。CPA 会自动热重载，无需重启。
-4. **验证加载。** CPA 日志应出现 `codex-reorder 0.7.3 configured: order=...`；如有配置告警，会紧随一条 `codex-reorder config:` 输出。
+4. **验证加载。** CPA 日志应出现 `codex-reorder 0.7.4 configured: order=...`；如有配置告警，会紧随一条 `codex-reorder config:` 输出。
 5. **访问面板**：`https://<CPA地址>/v0/resource/plugins/codex-reorder/dashboard`，输入 CPA 管理密钥即可查看实时状态。
 
 > **切换提示**
@@ -117,6 +117,18 @@ Reorder 的排序、额度查询和开窗依据订阅账号的周额度与 5 小
 
 从旧版本升级时，请移除 `manage_api_keys`。即使旧值为 `true`，插件也只会提示该选项已移除。旧状态文件中的上游 Key 账号和会话绑定不再恢复。开窗专用的下游鉴权配置 `warmup_api_key_file` 仍然有效。
 
+### 独立搜索
+
+独立的 `/v1/alpha/search` 和 `/backend-api/codex/alpha/search` 使用单独的搜索绑定。普通 Responses 请求里的 `web_search` 工具仍随对话调度。无需更改 CPA 原生粘性或添加反代规则。
+
+1. 同一调用方、同一搜索 ID 优先复用已有搜索账号。首次分配时，尝试沿用该调用方对应的 `codex:<搜索 ID>` 对话账号，否则按现有 `order` 排序。
+2. 换模型时仍须满足 CPA 的候选限制。原搜索账号缺席、暂停分配或额度耗尽时重新选择，只更新搜索绑定。搜索不会续期或改绑对话，不计入活跃对话数，也不会将周窗口标成正在开启。
+3. 搜索绑定只在内存中保留，沿用 `session_ttl`，最多 4,096 条，满后淘汰最久未使用的绑定。重载插件后重新建立。面板的近 24 小时统计单列搜索分配、复用和改绑，决策记录仅展示分配与改绑。
+
+CPA [v8.1.38 起为搜索提供调用方作用域](https://github.com/router-for-me/CLIProxyAPI/commit/1026327487afbbeed01de514863540dd4a20ed4f)。缺少作用域或搜索 ID 时，已识别的搜索仅按排序选号。当前本地 CPA 选号时未传路径，插件用直接 Codex 选号、非空模型、无普通会话标识、非内部回调及 `X-Session-ID`（来自请求体 `id`）联合识别。没有这些信号的请求保持原调度行为。
+
+搜索粘性不限制并发，也不额外重试。搜索 500 的重试取决于客户端设置，禁用重试的客户端可能直接收到错误。
+
 ### 特殊请求
 
 - **无会话 ID 的请求**：照常按 `order` 选号，但不建立会话绑定。经 new-api 等中转的 Codex 请求通常携带 `prompt_cache_key`，CPA 会据此生成会话 ID。
@@ -157,7 +169,7 @@ Reorder 的排序、额度查询和开窗依据订阅账号的周额度与 5 小
 面板正常时每 5 秒读取一次插件状态，不会定时向上游查额度。页面隐藏时暂停。网络故障时重试间隔逐步增加到 60 秒，成功后恢复。管理接口返回 401 或 403 时停止自动请求，请检查密钥、管理权限和访问策略后重新连接。
 
 - **账号总览**：可分配账号、有效绑定、预计下个账号、近期改绑、24/72 小时临期额度。展开账号查看近 5 分钟活跃绑定、紧迫度、生图、上次失败、额度观测与开窗记录。冷却仍由 CPA 负责。
-- **暂停新分配**：展开 CPA 文件账号后操作。已有可用绑定继续；新会话、无会话请求、改绑目标、生图、自动和手动开窗排除此账号，查询不受影响。当前请求所有候选都暂停时明确拒绝，不回退到内置调度。只影响插件接管的请求。恢复分配需手动操作；使用状态文件时按账号 ID 持久化，重新添加同名账号仍需恢复。
+- **暂停新分配**：展开 CPA 文件账号后操作。已有可用对话绑定继续；独立搜索（包括已有搜索绑定）、新会话、无会话请求、改绑目标、生图、自动和手动开窗排除此账号，查询不受影响。当前请求所有候选都暂停时明确拒绝，不回退到内置调度。只影响插件接管的请求。恢复分配需手动操作；使用状态文件时按账号 ID 持久化，重新添加同名账号仍需恢复。
 - **会话与决策**：按会话哈希筛选最近 300 条分配记录。展开查看当时的候选、决胜规则和迁移诊断。CPA 未提供原账号不代表已知根因。
 - **额度统计**：调度摘要独立于 `stats_interval`，按 5 分钟聚合最近 24 小时（最多 288 桶），不含开窗。黏性复用率分母为 sticky、new、rebind、held；上游失败并不等于最终请求失败。
 - **设置**：均衡优先沿用默认顺序；额度优先为 `priority, urgency`，可能集中到少数账号。高级设置保留自定义顺序、实时预览、紧迫度系数和套餐倍数。连续值后置规则很少决胜时会提示。开窗设置含专用 Key 状态和不调用模型的校验入口。
@@ -218,7 +230,7 @@ Codex 的周额度窗口在**首次使用**时才开始计时，7 天后重置�
 
 | 事件类型 | 触发时机 | 主要内容 |
 |---|---|---|
-| `pick` | 新会话、换号、`pinned`、`held`、生图 | 目标账号、原账号、模型、生效规则、决策原因、前三名候选排名 |
+| `pick` | 新会话、换号、`pinned`、`held`、生图、独立搜索绑定及改绑 | 目标账号、原账号、模型、生效规则、决策原因、前三名候选排名 |
 | `window_end` | 账号周额度窗口结束（每个窗口一行） | 结束时间、原因、样本是否可信、最后观测到的使用率与折算剩余百分点（`unused`） |
 | `image_usage` | 每次生图响应 | 账号、模型、请求状态及原始额度响应头 |
 | `warmup` | 每次开窗尝试 | 账号、执行结果、模型、提示词、HTTP 状态码等 |
@@ -299,6 +311,15 @@ make build   # 编译 dist/codex-reorder.so
 
 `make smoke` 会自动查找 CPA 可执行文件，找不到时从 `CPA_SRC`（默认 `../CLIProxyAPI`）编译。它覆盖的链路包括：新会话分散、紧迫度排序、粘性保持、429/502 故障切换且不回切、CPA 重启后绑定恢复、面板预览与保存、带前缀模型、自动开窗、额度查询，以及 API Key 交还 CPA 等。测试时会单独编译 `test/smoke/testdata/mock-auth.c`，让三个模拟账号访问本地上游。另用一个仅支持 API Key 的模型验证 CPA 原生调度。模拟凭据插件不随发布包分发。
 
+独立搜索测试使用 Linux 隔离网络命名空间和拒绝外部连接的本地模拟代理。先执行 `make build`，然后运行以下命令。CPA v8.1.38 以前的测试需额外设置 `SEARCH_NO_SCOPE=1`。
+
+```bash
+go test -c -o dist/search.test ./test/smoke
+CPA_BIN=/path/to/cli-proxy-api REORDER_LIB="$PWD/dist/codex-reorder.so" \
+  unshare -rn sh -c 'ip link set lo up && exec dist/search.test -test.v -test.run TestStandaloneSearchHost'
+```
+
+
 如需保留冒烟环境以手动调试面板：
 
 ```bash
@@ -336,6 +357,7 @@ lineage.go              从 CPA 元数据与请求头提取会话来源信息
 internal/reorder/       核心调度引擎（纯 Go，不依赖 cgo）
   engine.go             会话绑定、选号主流程与用量处理
   rank.go               新会话排序与决策原因生成
+  search.go             独立搜索绑定与账号选择
   image.go              生图请求路由与生图额度追踪
   config.go             配置解析与校验
   events.go             结构化日志事件与统计聚合

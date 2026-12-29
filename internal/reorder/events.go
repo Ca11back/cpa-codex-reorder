@@ -233,7 +233,7 @@ func (e *Engine) countPickLocked(res PickResult, now time.Time) {
 	switch res.Kind {
 	case KindNew:
 		a.new++
-	case KindSticky, KindNoSession, KindPinned, KindHeld, KindImage:
+	case KindSticky, KindNoSession, KindPinned, KindHeld, KindImage, KindSearch, KindSearchSticky, KindSearchRebind:
 		// The chosen account's session count did not change.
 		return
 	}

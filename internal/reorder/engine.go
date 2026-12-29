@@ -56,7 +56,7 @@ type Candidate struct {
 
 // PickInput is the scheduler request reduced to what the policy needs.
 type PickInput struct {
-	// SessionID is CPA's canonical session identity (metadata canonical_session_id).
+	// SessionID is CPA's canonical chat identity or the standalone search ID.
 	SessionID string
 	// Scope is CPA's opaque caller scope; it keeps equal session IDs from different clients apart.
 	Scope string
@@ -72,6 +72,7 @@ type PickInput struct {
 	WarmupToken string
 	// Image marks an image generation request (CPA metadata request_path).
 	Image      bool
+	Search     bool
 	Candidates []Candidate
 	// Lineage carries what CPA and the client reported about where the session
 	// comes from (parent session, fork, Codex subagent signals). Only logged.
@@ -238,6 +239,7 @@ type Engine struct {
 	cfg        Config
 	now        func() time.Time
 	sessions   map[string]*session
+	searches   searchCache
 	accounts   map[string]*account
 	selections map[string]selectionRef
 	decisions  []Decision
@@ -317,7 +319,7 @@ func (e *Engine) Pick(in PickInput) PickResult {
 	now := e.now()
 	e.housekeepingLocked(now, false)
 	res := e.pickLocked(in, now)
-	if res.AuthID != "" && res.Kind != KindWarmup && !in.Image {
+	if res.AuthID != "" && res.Kind != KindWarmup && !in.Image && !in.Search {
 		a := e.accounts[res.AuthID]
 		a.lastChatPickAt = now
 		if !a.Weekly.Active(now) {
@@ -360,6 +362,9 @@ func (e *Engine) pickLocked(in PickInput, now time.Time) PickResult {
 	}
 	if len(ids) == 0 {
 		return PickResult{}
+	}
+	if in.Search {
+		return e.searchPickLocked(in, ids, now)
 	}
 	if len(ids) == 1 && in.Pinned && e.isWarmupPickLocked(ids[0], in.WarmupToken) {
 		if e.accounts[ids[0]].Draining {
@@ -615,6 +620,7 @@ func (e *Engine) housekeepingLocked(now time.Time, force bool) {
 		return
 	}
 	e.lastHousekeeping = now
+	e.searches.expire(now.Add(-e.cfg.SessionTTL))
 	referenced := make(map[string]bool, len(e.sessions)*2)
 	for key, s := range e.sessions {
 		if !e.sessionActive(s, now) {
@@ -652,7 +658,7 @@ func (e *Engine) logLocked(d Decision) {
 		d.Ranking = d.Ranking[:maxRankingEntries]
 	}
 	e.decisions = append(e.decisions, d)
-	if d.Kind != KindNoSession {
+	if d.Kind != KindNoSession && !(d.Kind == KindSearch && d.Session == "") {
 		e.emitLocked(EventPick, pickEvent(d))
 	}
 	if len(e.decisions) > maxDecisions {

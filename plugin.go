@@ -20,7 +20,7 @@ import (
 
 const (
 	pluginName    = "codex-reorder"
-	pluginVersion = "0.7.3"
+	pluginVersion = "0.7.4"
 	pluginAuthor  = "cpa-codex-reorder"
 	// pluginRepository must be non-empty: CPA rejects plugins without a repository URL.
 	pluginRepository = "https://github.com/Ca11back/cpa-codex-reorder"
@@ -371,7 +371,21 @@ func pickInput(req pluginapi.SchedulerPickRequest) (reorder.PickInput, bool) {
 	if sessionID == "" {
 		sessionID = metaString(meta, metaExecutionSessionID)
 	}
+	path := metaString(meta, metaRequestPath)
+	searchID := headerValue(req.Options.Headers, "X-Session-ID")
+	search := path == "/v1/alpha/search" || path == "/backend-api/codex/alpha/search"
+	// Local CPA routes standalone searches through direct Codex selection.
+	// It copies body.id to X-Session-ID but omits request_path. Ordinary
+	// execution uses mixed selection, and Codex Live has no selection model.
+	if path == "" && provider == reorder.ProviderCodex && strings.TrimSpace(req.Model) != "" &&
+		sessionID == "" && metaString(meta, metaSource) != internalModelSource && searchID != "" {
+		search = true
+	}
+	if search {
+		sessionID = searchID
+	}
 	return reorder.PickInput{
+		Search:      search,
 		SessionID:   sessionID,
 		Scope:       metaString(meta, metaCallerScope),
 		SelectionID: metaString(meta, metaSelectionID),
@@ -379,7 +393,7 @@ func pickInput(req pluginapi.SchedulerPickRequest) (reorder.PickInput, bool) {
 		TraceID:     diagnosticID(metaString(meta, metaTraceID)),
 		Pinned:      metaString(meta, metaPinnedAuthID) != "",
 		Model:       req.Model,
-		Image:       reorder.IsImagePath(metaString(meta, metaRequestPath)),
+		Image:       reorder.IsImagePath(path),
 		WarmupToken: warmupToken,
 		Candidates:  cands,
 		Lineage:     lineageFrom(meta, req.Options.Headers),
