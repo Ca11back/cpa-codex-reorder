@@ -20,21 +20,18 @@ import (
 
 const (
 	pluginName    = "codex-reorder"
-	pluginVersion = "0.7.4"
+	pluginVersion = "0.7.5-bridge.1"
 	pluginAuthor  = "cpa-codex-reorder"
 	// pluginRepository must be non-empty: CPA rejects plugins without a repository URL.
 	pluginRepository = "https://github.com/Ca11back/cpa-codex-reorder"
 
-	// statePath is the authenticated Management API route serving dashboard data.
-	drainPath   = "/codex-reorder/drain"
-	checkPath   = "/codex-reorder/access-check"
-	statePath   = "/codex-reorder/state"
-	previewPath = "/codex-reorder/preview"
-	// probeTargetsPath lists the accounts the dashboard may query; probePath
-	// receives each result. The dashboard runs the query itself through CPA's
-	// api-call, so CPA supplies the token and the account's own proxy.
+	drainPath        = "/codex-reorder/drain"
+	checkPath        = "/codex-reorder/access-check"
+	statePath        = "/codex-reorder/state"
+	previewPath      = "/codex-reorder/preview"
 	probeTargetsPath = "/codex-reorder/probe-targets"
 	probePath        = "/codex-reorder/probe"
+	probeRefreshPath = "/codex-reorder/probe-refresh"
 	// dashboardPath is the public resource route serving the (data-free) dashboard page.
 	dashboardPath = "/dashboard"
 
@@ -509,6 +506,10 @@ func managementRegistration() managementRegistrationResponse {
 			Description: "Record one quota query result (wham/usage response) for an account.",
 		}, {
 			Method:      http.MethodPost,
+			Path:        probeRefreshPath,
+			Description: "Refresh one Codex account's quota through the local CPA management API.",
+		}, {
+			Method:      http.MethodPost,
 			Path:        warmupPath,
 			Description: "Open an account's weekly window now (one minimal request through CPA).",
 		}, {
@@ -572,6 +573,12 @@ func handleManagement(raw []byte) ([]byte, error) {
 		return jsonResponse(http.StatusOK, engine.Preview(proposed, offered, hostKnown))
 	case strings.HasSuffix(path, probeTargetsPath):
 		return jsonResponse(http.StatusOK, buildProbeTargets(strings.TrimSpace(req.Query.Get("auth_id"))))
+	case strings.HasSuffix(path, probeRefreshPath):
+		if req.Method != http.MethodPost {
+			return jsonResponse(http.StatusMethodNotAllowed, probeResponse{Error: "use POST"})
+		}
+		status, resp := refreshProbe(req)
+		return jsonResponse(status, resp)
 	case strings.HasSuffix(path, probePath):
 		if !strings.EqualFold(req.Method, http.MethodPost) {
 			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "use POST"})

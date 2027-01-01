@@ -233,11 +233,25 @@ func TestManagementRegistrationMatchesHostSchema(t *testing.T) {
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Routes) != 8 || resp.Routes[6].Path != drainPath || resp.Routes[7].Path != checkPath || resp.Routes[4].Path != warmupPath || resp.Routes[5].Path != warmupBatchPath || resp.Routes[5].Method != http.MethodPost || resp.Routes[0].Path != statePath || resp.Routes[0].Method != http.MethodGet ||
-		resp.Routes[1].Path != previewPath || resp.Routes[1].Method != http.MethodPost ||
-		resp.Routes[2].Path != probeTargetsPath || resp.Routes[2].Method != http.MethodGet ||
-		resp.Routes[3].Path != probePath || resp.Routes[3].Method != http.MethodPost {
-		t.Fatalf("routes = %+v", resp.Routes)
+	want := map[string]string{
+		"/codex-reorder/state":         http.MethodGet,
+		"/codex-reorder/probe-targets": http.MethodGet,
+		"/codex-reorder/preview":       http.MethodPost,
+		"/codex-reorder/probe":         http.MethodPost,
+		"/codex-reorder/probe-refresh": http.MethodPost,
+		"/codex-reorder/warmup":        http.MethodPost,
+		"/codex-reorder/warmup-batch":  http.MethodPost,
+		"/codex-reorder/drain":         http.MethodPost,
+		"/codex-reorder/access-check":  http.MethodPost,
+	}
+	for _, route := range resp.Routes {
+		if method, ok := want[route.Path]; !ok || route.Method != method {
+			t.Fatalf("unexpected route %s %s", route.Method, route.Path)
+		}
+		delete(want, route.Path)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing routes: %v", want)
 	}
 	if len(resp.Resources) != 1 || resp.Resources[0].Path != dashboardPath || resp.Resources[0].Menu == "" {
 		t.Fatalf("resources = %+v", resp.Resources)
@@ -641,6 +655,126 @@ func TestProbeTargetsListAccountsWithoutTokens(t *testing.T) {
 	_ = json.Unmarshal(mgmtCall(t, http.MethodGet, probeTargetsPath, "auth_id=a.json", "").Body, &single)
 	if len(single.Targets) != 1 || single.Targets[0].Skip != "" || single.Targets[0].AccountID != "acct-idx-a" {
 		t.Fatalf("single account: %+v", single.Targets)
+	}
+}
+
+func TestProbeRefreshRejectsInvalidRequests(t *testing.T) {
+	resetPlugin(t, []pluginapi.HostAuthFileEntry{
+		{ID: "a.json", AuthIndex: "idx", Provider: "codex"},
+		{ID: "off.json", AuthIndex: "off", Provider: "codex", Disabled: true},
+		{ID: "missing-index.json", Provider: "codex"},
+		{ID: "codex:apikey:key", AuthIndex: "key", Provider: "codex"},
+		{ID: "other.json", AuthIndex: "other", Provider: "gemini"},
+	})
+	for _, body := range []string{
+		`{}`, `{"auth_id":1}`, `{"auth_id":" "}`, `{"auth_id":"a.json"}{}`,
+		`{"auth_id":"a.json","auth_id":"a.json"}`, `{"auth_id":"a.json","url":"http://example.invalid"}`,
+		`{"auth_id":"a.json","auth_index":"another"}`, `{"auth_id":"a.json","headers":{}}`,
+		`{"auth_id":"off.json"}`, `{"auth_id":"missing-index.json"}`, `{"auth_id":"unknown"}`,
+		`{"auth_id":"other.json"}`, `{"auth_id":"codex:apikey:key"}`,
+	} {
+		status, out := refreshProbe(managementRequest{Body: []byte(body), Headers: http.Header{"Authorization": {"Bearer test"}}})
+		if status != 400 || out.OK {
+			t.Errorf("%q: got %d, %+v", body, status, out)
+		}
+	}
+	if resp := mgmtCall(t, http.MethodGet, probeRefreshPath, "", ""); resp.StatusCode != 405 {
+		t.Fatalf("GET: %d", resp.StatusCode)
+	}
+	if resp := mgmtCall(t, http.MethodPost, probeRefreshPath, "", `{"auth_id":"a.json"}`); resp.StatusCode != 422 {
+		t.Fatalf("missing management key: %d", resp.StatusCode)
+	}
+}
+
+func TestProbeRefreshThroughLocalCPA(t *testing.T) {
+	const success = `{"status_code":200,"body":"{\"rate_limit\":{\"primary_window\":{\"used_percent\":23,\"limit_window_seconds\":604800,\"reset_after_seconds\":360000}}}"}`
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+		want int
+	}{
+		{"success", 200, success, 200},
+		{"account failure", 200, `{"status_code":401,"body":"expired"}`, 200},
+		{"management rejected", 401, "", 422},
+		{"transient", 503, "", 502},
+		{"wrong instance", 0, "", 422},
+		{"account replaced", 200, success, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probeHost(t)
+			base := hostCall
+			reads := 0
+			hostCall = func(method string, payload any) (json.RawMessage, error) {
+				switch method {
+				case pluginabi.MethodHostModelExecute:
+					t.Fatal("quota refresh sent a model request")
+				case pluginabi.MethodHostAuthList:
+					reads++
+					if reads > 1 && tc.name == "account replaced" {
+						return json.RawMessage(`{"files":[{"id":"a.json","auth_index":"replaced","provider":"codex"}]}`), nil
+					}
+				}
+				return base(method, payload)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v0/resource/plugins/codex-reorder/dashboard" {
+					if r.Header.Get("Authorization") != "" {
+						t.Error("sent key before instance verification")
+					}
+					if tc.code != 0 {
+						w.Header().Set(warmupLoopbackHeader, warmupInstance)
+					}
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				if tc.code == 0 || r.Method != http.MethodPost || r.URL.Path != "/v8/management/requests/api-call" ||
+					r.Header.Get("Authorization") != "Bearer local-test" || r.Header.Get("Cookie") != "" {
+					t.Error("unexpected api-call or headers")
+					w.WriteHeader(400)
+					return
+				}
+				var req struct {
+					Index       string `json:"auth_index"`
+					URL, Method string
+					Header      map[string]string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Index != "idx-a" || req.URL != reorder.DefaultQuotaProbeURL ||
+					req.Method != "GET" || req.Header["Authorization"] != "Bearer $TOKEN$" || req.Header["Chatgpt-Account-Id"] != "acct-idx-a" {
+					t.Error("incorrect quota request")
+				}
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			cfg := engine.Config()
+			cfg.WarmupManagementPort = server.Listener.Addr().(*net.TCPAddr).Port
+			engine.SetConfig(cfg)
+			raw := call(t, pluginabi.MethodManagementHandle, managementRequest{
+				Method: http.MethodPost, Path: "/v0/management" + probeRefreshPath, Body: []byte(`{"auth_id":"a.json"}`),
+				Headers: http.Header{"Authorization": {"Bearer local-test"}, "Cookie": {"test=1"}},
+			})
+			var reply managementResponse
+			var out probeResponse
+			if json.Unmarshal(raw, &reply) != nil || json.Unmarshal(reply.Body, &out) != nil || reply.StatusCode != tc.want || out.OK != (tc.name == "success") {
+				t.Fatalf("got %d, %s", reply.StatusCode, reply.Body)
+			}
+			info := engine.ProbeInfo("a.json")
+			switch tc.name {
+			case "success":
+				if out.Account == nil || out.Account.Weekly == nil || out.Account.Weekly.UsedPercent != 23 || info.DataAt.IsZero() {
+					t.Fatal("missing quota")
+				}
+			case "account failure":
+				if !strings.Contains(info.LastProbeError, "401") {
+					t.Fatal(info.LastProbeError)
+				}
+			default:
+				if !info.LastProbeAt.IsZero() {
+					t.Fatal("recorded a result for a shared error or replaced account")
+				}
+			}
+		})
 	}
 }
 

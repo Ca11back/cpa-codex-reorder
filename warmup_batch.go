@@ -61,12 +61,7 @@ func queueWarmupBatch(raw []byte, headers http.Header) (int, map[string]any) {
 	if len(raw) > probeMaxBodyBytes || json.Unmarshal(raw, &req) != nil || len(req.AuthIDs) == 0 {
 		return http.StatusBadRequest, map[string]any{"error": "需要提供要开窗的账号"}
 	}
-	keys := make(http.Header)
-	for _, name := range []string{"Authorization", "X-Management-Key"} {
-		if value := headers.Get(name); value != "" {
-			keys.Set(name, value)
-		}
-	}
+	keys := probeManagementHeaders(headers)
 	if len(keys) == 0 {
 		return http.StatusBadRequest, map[string]any{"error": "缺少用于额度复查的管理密钥"}
 	}

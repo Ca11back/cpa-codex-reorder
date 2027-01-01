@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,13 +11,8 @@ import (
 
 	"github.com/Ca11back/cpa-codex-reorder/internal/reorder"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
-
-// Quota queries are driven by the dashboard: it asks the plugin which accounts
-// to query (probe-targets), sends each query through CPA's own
-// POST /v8/management/requests/api-call (CPA fills in the account's token and uses the
-// account's proxy_url), and hands the response to the plugin (probe). The plugin
-// itself never sends a request and never holds a token.
 
 type probeTarget struct {
 	AuthID      string    `json:"auth_id"`
@@ -43,6 +39,16 @@ const (
 	skipFresh    = "fresh"
 	skipNoIndex  = "no_index"
 )
+
+func probeSkip(entry pluginapi.HostAuthFileEntry) string {
+	if entry.Disabled || strings.EqualFold(entry.Status, "disabled") {
+		return skipDisabled
+	}
+	if entry.AuthIndex == "" {
+		return skipNoIndex
+	}
+	return ""
+}
 
 // buildProbeTargets lists CPA's Codex account credentials (OAuth / PAT auth
 // files). With onlyID set, it returns just that account and never skips it as
@@ -74,12 +80,8 @@ func buildProbeTargets(onlyID string) probeTargetsResponse {
 		}
 		info := engine.ProbeInfo(id)
 		t := probeTarget{AuthID: id, AuthIndex: entry.AuthIndex, Name: name, DataAt: info.DataAt, LastProbeAt: info.LastProbeAt}
-		switch {
-		case entry.Disabled || strings.EqualFold(entry.Status, "disabled"):
-			t.Skip = skipDisabled
-		case entry.AuthIndex == "":
-			t.Skip = skipNoIndex
-		case onlyID == "" && !info.DataAt.IsZero() && now.Sub(info.DataAt) < probeFreshFor:
+		t.Skip = probeSkip(entry)
+		if t.Skip == "" && onlyID == "" && !info.DataAt.IsZero() && now.Sub(info.DataAt) < probeFreshFor {
 			t.Skip = skipFresh
 		}
 		if t.Skip == "" {
@@ -121,6 +123,69 @@ type probeResponse struct {
 	OK      bool                 `json:"ok"`
 	Error   string               `json:"error,omitempty"`
 	Account *reorder.AccountView `json:"account,omitempty"`
+}
+
+func probeManagementHeaders(headers http.Header) http.Header {
+	keys := make(http.Header)
+	for _, name := range []string{"Authorization", "X-Management-Key"} {
+		if value := headers.Get(name); value != "" {
+			keys.Set(name, value)
+		}
+	}
+	return keys
+}
+
+// Accept exactly one auth_id. CPA chooses the credential, proxy and token.
+func refreshProbe(req managementRequest) (int, probeResponse) {
+	if len(req.Body) > probeMaxBodyBytes {
+		return http.StatusRequestEntityTooLarge, probeResponse{Error: "request too large"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(req.Body))
+	open, _ := dec.Token()
+	key, _ := dec.Token()
+	var id string
+	if len(req.Query) != 0 || open != json.Delim('{') || key != "auth_id" || dec.Decode(&id) != nil ||
+		dec.More() || !json.Valid(req.Body) || strings.TrimSpace(id) == "" {
+		return http.StatusBadRequest, probeResponse{Error: "需要指定单个账号 auth_id"}
+	}
+	keys := probeManagementHeaders(req.Headers)
+	if len(keys) == 0 {
+		return http.StatusUnprocessableEntity, probeResponse{Error: "缺少用于额度查询的管理密钥"}
+	}
+	entries, _, _, err := hostAccounts()
+	if err != nil {
+		return http.StatusBadGateway, probeResponse{Error: "无法读取 CPA 账号状态"}
+	}
+	entry := entries[id]
+	if probeSkip(entry) != "" {
+		return http.StatusBadRequest, probeResponse{Error: "账号已移除或不可用"}
+	}
+	cfg := engine.Config()
+	base := warmupLoopbackURL(cfg.WarmupManagementPort)
+	if err := checkWarmupLoopback(base); err != nil {
+		return http.StatusUnprocessableEntity, probeResponse{Error: err.Error()}
+	}
+	p := batchProbe{base: base, url: cfg.QuotaProbeURL, headers: keys}
+	usage, observedAt, probeErr := p.check(entry.AuthIndex)
+	if p.stopReason != "" {
+		return http.StatusUnprocessableEntity, probeResponse{Error: p.stopReason}
+	}
+	if p.failures != 0 {
+		return http.StatusBadGateway, probeResponse{Error: probeErr.Error()}
+	}
+	entries, _, _, err = hostAccounts()
+	if err != nil {
+		return http.StatusBadGateway, probeResponse{Error: "无法读取 CPA 账号状态"}
+	}
+	if current := entries[id]; current.AuthIndex != entry.AuthIndex || probeSkip(current) != "" {
+		return http.StatusBadRequest, probeResponse{Error: "账号已变更，请刷新后重试"}
+	}
+	if probeErr != nil {
+		view := engine.RecordProbeError(id, probeErr.Error())
+		return http.StatusOK, probeResponse{Error: probeErr.Error(), Account: &view}
+	}
+	view := engine.ApplyProbe(id, usage, observedAt)
+	return http.StatusOK, probeResponse{OK: true, Account: &view}
 }
 
 // recordProbe stores one query result. Only Codex account credentials CPA
