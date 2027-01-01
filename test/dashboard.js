@@ -26,6 +26,7 @@ async (page) => {
     code = 200,
     save = 200;
   await p.addInitScript(() => {
+    window.confirm = () => true;
     if (location.search.includes("storage"))
       Object.defineProperty(window, "sessionStorage", {
         get() {
@@ -166,6 +167,64 @@ async (page) => {
     const count = states;
     await p.clock.fastForward(65000);
     check(count === states && (await p.isVisible("#key")), "10/20/40/60 backoff, recovery at 5s, then 403 stops");
+    await p.clock.resume();
+    await p.route("**/bridge-host", r => r.fulfill({contentType:"text/html", body:"<body></body>"}));
+    await p.goto(new URL("/bridge-host", url).href);
+    await p.evaluate(({url, state}) => {
+      sessionStorage.setItem("codex-reorder-management-key", "native-only");
+      window.calls = [];
+      const ctx = { mode: "full-web", pluginId: "codex-reorder", pluginRouteBase: "/scoped", runtimeGeneration: 1 };
+      window.__CPAMP_PLUGIN_HOST__ = {
+        version: 1,
+        getBridgeContext: () => ctx,
+        async request(caller, req) {
+          window.calls.push(req);
+          const reply = (data, status = 200) => ({ status, body: JSON.stringify(data), etag: '"rev1"' });
+          if (window.revoked) return reply({}, 403);
+          if (req.target === "config") return req.method === "GET" ? reply({}) : reply({}, 412);
+          if (req.path.includes("/state?")) {
+            if (ctx.runtimeGeneration === 1) return {status:409, errorCode:"plugin_generation_mismatch"};
+            return reply(state);
+          }
+          if (req.path.endsWith("/probe-targets")) return reply({targets:[{auth_id:"mock",name:"demo"}]});
+          if (req.path.endsWith("/probe-refresh")) return reply({ok:true});
+          if (req.path.endsWith("/preview")) return reply({config:{},current:{entries:[]}, proposed:{entries:[]}});
+          return reply({}, 404);
+        },
+        async refreshBridge() {
+          ctx.runtimeGeneration++;
+          return {status:"updated"};
+        },
+      };
+      const frame = document.createElement("iframe");
+      frame.src = url;
+      document.body.append(frame);
+    }, {url, state});
+    const frame = p.frameLocator("iframe");
+    await frame.locator("#status").filter({hasText:"更新于"}).waitFor();
+    check(await frame.locator("#key").isHidden(), "Full Web connects through the host after generation refresh");
+    await frame.locator("#probeAll").click();
+    await frame.locator("#probeStatus").filter({hasText:"成功 1"}).waitFor();
+    await frame.locator('[data-tab="settings"]').click();
+    await frame.locator("#editToggle").click();
+    await frame.locator("#preset").selectOption("quota");
+    await frame.locator("#previewBox .cmp").waitFor();
+    await frame.locator("#saveOrder").click();
+    await frame.locator("#saveStatus").filter({hasText:"未覆盖"}).waitFor();
+    const sent = await p.evaluate(() => window.calls);
+    const writes = sent.filter(req => req.target === "config" && req.method === "PATCH");
+    check(writes.length === 1 && writes[0].headers["If-Match"] === '"rev1"', "stale config write sends ETag once");
+    check(sent.every(req => !req.headers.Authorization && (req.target === "config" ||
+      req.path.startsWith("/v0/management/codex-reorder/"))), "only scoped requests without credentials");
+    const quota = sent.find(req => req.path?.endsWith("/probe-refresh"));
+    check(quota.method === "POST" && quota.body === '{"auth_id":"mock"}', "refresh sends only the account ID");
+    await p.evaluate(() => { window.revoked = true; });
+    await frame.locator("#toggle").click();
+    await frame.locator("#toggle").click();
+    await frame.locator("#connectionNotice").filter({hasText:"CPAMP"}).waitFor();
+    check(await frame.locator("#key").isHidden() && await frame.locator("main").isHidden() &&
+      await p.evaluate(() => sessionStorage.getItem("codex-reorder-management-key") === "native-only"),
+      "host rejection hides data without switching to a native key");
     return results;
   } finally {
     await p.close();

@@ -31,7 +31,7 @@
 
 ### 环境要求
 
-- **Reorder v0.7.4 最低支持 CPA v8.0.44**（插件 C ABI 1）。配置保存依赖 [v8.0.31 引入的条件写入](https://github.com/router-for-me/CLIProxyAPI/commit/fa68946ad572f275b210595f63994dfeb9f0fe75)，并发请求的结果归属依赖 [v8.0.44 引入的 `selection_id`](https://github.com/router-for-me/CLIProxyAPI/commit/e5321f535cafa17ca8775b3500938432af5bf27a)。
+- **Reorder 直连最低支持 CPA v8.0.44**（插件 C ABI 1）。配置保存依赖 [v8.0.31 引入的条件写入](https://github.com/router-for-me/CLIProxyAPI/commit/fa68946ad572f275b210595f63994dfeb9f0fe75)，并发请求的结果归属依赖 [v8.0.44 引入的 `selection_id`](https://github.com/router-for-me/CLIProxyAPI/commit/e5321f535cafa17ca8775b3500938432af5bf27a)。
 - CPA 内置管理 API 只用 v8，不回退旧接口。如果使用自己的反向代理，受保护的管理入口需将插件页面、插件管理请求和以下接口转发到同一 CPA 实例： `/v8/management/requests/api-call` 和 `/v8/management/config/plugins/configs/codex-reorder`，透传 `ETag` 与 `If-Match`；插件自定义的 `/v0/management/codex-reorder/*` 与 `/v0/resource/plugins/*` 保持不变。
 - Linux，Go `1.26+`，以及 cgo 所需的 `gcc`
 
@@ -48,7 +48,7 @@ make build
 1. **停用其他 Codex 调度插件。** CPA 同一时间仅允许一个调度插件生效。若此前安装过类似插件（如 `codex-quota-scheduler`），请将其 `enabled` 设为 `false` 或移除对应的 `.so`。部分调度插件即使不负责调度，仍会监听用量或拦截请求，务必彻底停用。
 2. **放置插件文件。** 将 `dist/codex-reorder.so` 复制到 CPA 插件目录（CPA 优先扫描 `plugins/linux/amd64/`，其次为 `plugins/`）。插件 ID 由文件名决定，`codex-reorder.so` 与 `codex-reorder-v0.7.4.so` 均识别为 `codex-reorder`。`config.yaml` 中未声明其配置时不会加载，因此可以先放文件、后启用。
 3. **合并配置。** 参考 [config.example.yaml](config.example.yaml)，将 `plugins.configs.codex-reorder` 配置段写入 CPA 的 `config.yaml`。CPA 会自动热重载，无需重启。
-4. **验证加载。** CPA 日志应出现 `codex-reorder 0.7.4 configured: order=...`；如有配置告警，会紧随一条 `codex-reorder config:` 输出。
+4. **验证加载。** CPA 日志应出现 `codex-reorder <版本> configured: order=...`；如有配置告警，会紧随一条 `codex-reorder config:` 输出。
 5. **访问面板**：`https://<CPA地址>/v0/resource/plugins/codex-reorder/dashboard`，输入 CPA 管理密钥即可查看实时状态。
 
 > **切换提示**
@@ -152,7 +152,7 @@ CPA [v8.1.38 起为搜索提供调用方作用域](https://github.com/router-for
 | `warmup_enabled` | `false` | 是否启用自动开窗（开启后会实际发送请求） |
 | `warmup_model` | `gpt-6-luna` | 开窗请求使用的模型 |
 | `warmup_api_key_file` | 空 | 开窗专用 CPA 下游 Key 文件的路径。启用模型权限策略时需要设置 |
-| `warmup_management_port` | `8317` | 专用 Key 和批量额度复查使用同一 CPA 实例的本机 HTTP 端口 |
+| `warmup_management_port` | `8317` | 开窗校验和 CPAMP 额度查询使用的本机 CPA HTTP 端口 |
 | `warmup_reasoning_effort` | `low` | 开窗请求的思考强度（CPA 内置的 Codex 模型无法关闭思考，`low` 消耗最低） |
 | `warmup_hours` | `09:00-22:00` | 允许自动开窗的时段，支持跨零点（如 `22:00-02:00`）；`00:00-24:00` 表示全天 |
 | `warmup_timezone` | `Asia/Shanghai` | `warmup_hours` 所用时区 |
@@ -164,7 +164,11 @@ CPA [v8.1.38 起为搜索提供调用方作用域](https://github.com/router-for
 
 ## Web 面板
 
-在 CPA 官方管理中心的插件菜单选择 **Codex Reorder**，或直接打开 `https://<CPA地址>/v0/resource/plugins/codex-reorder/dashboard`，保留 CPA 地址中的反代路径前缀。使用 CPA 管理密钥连接。第三方面板可能只转发部分管理接口，能看到页面和账号不代表能刷新额度或保存配置。遇到入口限制请改用上述地址，无需关闭第三方面板的隔离保护。
+在 CPA 官方管理中心的插件菜单选择 **Codex Reorder**，或直接打开 `https://<CPA地址>/v0/resource/plugins/codex-reorder/dashboard`，保留 CPA 地址中的反代路径前缀。使用 CPA 管理密钥连接。
+
+在 CPAMP 2.x Full Web 中，从插件菜单打开 Reorder。需要 Plugin Host Bridge v1 和 CPA v8.1.29 或更新版本。页面使用当前登录会话，宿主代发本插件的管理请求和配置读写。无需再次输入密钥。升级后若提示接口未声明，请刷新 CPAMP 插件列表并重新打开。桥接失效时页面不会改用直连密钥。
+
+CPAMP 中的手动额度刷新需要插件能通过 `127.0.0.1` 访问当前 CPA 的 HTTP 管理端口。端口不是 8317 时，请将 `warmup_management_port` 设为实际端口。仅提供 HTTPS 或无法使用本机回环时，可在 CPA 原生面板查询。
 
 面板正常时每 5 秒读取一次插件状态，不会定时向上游查额度。页面隐藏时暂停。网络故障时重试间隔逐步增加到 60 秒，成功后恢复。管理接口返回 401 或 403 时停止自动请求，请检查密钥、管理权限和访问策略后重新连接。
 
@@ -178,7 +182,7 @@ CPA [v8.1.38 起为搜索提供调用方作用域](https://github.com/router-for
 
 **统计口径**：每个账号保留最近 12 个周窗口摘要。只有正常到期且最后观测在到期前一小时内的窗口进入平均值、按套餐倍数加权的使用率和折算余量；提前变化、查询提前发现空闲、观测过旧与无法确认均单列。临期汇总只包括未禁用、已开窗且一小时内有观测的额度，按 `剩余百分比 × 倍数 / 100` 计标准周份数。这是最近观测估算，不是实际损失、Token 数或费用。升级后开始记录，不回填旧日志；关闭状态持久化后重启丢失摘要与暂停状态。
 
-**安全模型**：CPA 的插件资源路径（`/v0/resource/...`）**无需认证即可访问**，因此面板 HTML 本身只是空壳，不含任何业务数据；所有数据拉取、预览、保存与查询均经由需要管理密钥的 Management API 完成。能在面板上保存设置的人，本就能修改 CPA 的全部配置，面板不会放大任何权限。管理密钥使用当前标签页的 `sessionStorage`。存储不可用时仅在当前页面内存中使用，刷新后需要重新输入。隔离沙箱中的页面只显示入口提示，不收集密钥。会话 ID 仅存哈希，不记录原文。
+**安全模型**：CPA 的插件资源路径（`/v0/resource/...`）**无需认证即可访问**，因此面板 HTML 本身只是空壳，不含任何业务数据；所有数据拉取、预览、保存与查询均经由需要管理密钥的 Management API 完成。直连时，管理密钥使用当前标签页的 `sessionStorage`。存储不可用时仅在当前页面内存中使用，刷新后需要重新输入。隔离沙箱中的页面只显示入口提示，不收集密钥。会话 ID 仅存哈希，不记录原文。
 
 ## 自动开窗
 
@@ -204,14 +208,14 @@ Codex 的周额度窗口在**首次使用**时才开始计时，7 天后重置�
 
 插件日常通过请求的响应头被动更新额度。刚部署、新增账号，或账号同时在其他地方使用时，数据可能缺失或过时，可通过面板的**刷新额度**（全部）或单账号**查询**主动同步。
 
-查询由面板通过 CPA 的 `api-call` 接口请求 `https://chatgpt.com/backend-api/wham/usage`，**由 CPA 根据账号索引填入令牌、选择代理**，查询结果再交由插件解析。
+查询通过 CPA 的 `api-call` 接口请求 `https://chatgpt.com/backend-api/wham/usage`，**由 CPA 根据账号索引填入令牌、选择代理**，查询结果再交由插件解析。
 
 - 仅在手动点击时执行，无后台定时轮询。串行查询，每个账号间隔 2 秒（10 个账号约半分钟），查询完成前请勿关闭面板；全部刷新时自动跳过 10 分钟内已有数据的账号。
 - 该接口只读，不消耗额度，也不会触发开窗。
 - 管理接口鉴权失败、路由不存在、管理端限流或返回格式错误时立即停止本批。网络或网关故障连续 3 次也会停止。此类故障不写入账号错误记录。
 - 上游返回的单账号错误（例如 CPA 请求成功，额度服务返回 401）只记录到该账号，保留已有额度快照，继续处理其余账号。
 - 批量开窗的额度复查遵循相同规则。发送前复查失败则跳过该账号；发送后复查失败会保留“已发送、未确认”结果，不重复发送。
-- 面板普通额度查询由浏览器调用 CPA；手动开窗由插件短暂使用该次管理请求凭据，经本机回环访问 CPA 复查，不持久化管理密钥。CPA 虽然提供了供插件使用的额度接口，但 `.so` 插件经由该接口发出的请求不走账号代理（会从服务器 IP 直连），因此未采用。
+- 直连时由浏览器调用 CPA。CPAMP Full Web 通过 `POST /v0/management/codex-reorder/probe-refresh` 每次提交一个 `auth_id`。插件核对账号与本机 CPA 实例后，用本次管理请求的凭据调用 CPA 查询额度，不持久化密钥，不执行模型请求。CPA 虽然提供了供插件使用的额度接口，但 `.so` 插件经由该接口发出的请求不走账号代理（会从服务器 IP 直连），因此未采用。
 
 ## 生图请求路由
 

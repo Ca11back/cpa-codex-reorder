@@ -200,7 +200,7 @@
 <header>
   <h1>Codex Reorder <small id="version"></small></h1>
   <div class="row" id="connectionControls">
-    <form id="connect" class="row">
+    <form id="connect" class="row" hidden>
       <input id="key" type="password" placeholder="CPA 管理密钥" autocomplete="off">
       <button id="save" type="submit" class="primary">连接</button>
     </form>
@@ -259,7 +259,7 @@
         </div>
       </form>
     </dialog>
-    <div class="account-list"><div id="accounts" class="empty">输入管理密钥后加载。</div></div>
+    <div class="account-list"><div id="accounts" class="empty">连接后加载。</div></div>
   </section>
   <section data-page="sessions" hidden>
     <h2>会话绑定</h2>
@@ -834,11 +834,11 @@
   let previewSeq = 0;
   let savedNote = "";
 
-  let managementKey = "";
+  let connection = null;
   let session = 0;
   function updateKey(value) {
     session++;
-    managementKey = value;
+    connection = value ? { key: value } : null;
     try {
       if (value) sessionStorage.setItem(KEY_STORAGE, value);
       else sessionStorage.removeItem(KEY_STORAGE);
@@ -852,16 +852,77 @@
     notice.textContent = "浏览器存储不可用，管理密钥仅在本页内存中使用。刷新后请重新连接。";
   }
 
-  // Only the management HTTP status affects this session. A nested 401 from
-  // an account's upstream is data inside a successful api-call response.
+  function stopBridge(message) {
+    connection = null;
+    session++;
+    loadSerial++;
+    clearTimeout(timer);
+    loading = false;
+    document.querySelector("main").hidden = true;
+    $("connectionControls").hidden = true;
+    notice.hidden = false;
+    notice.textContent = message;
+    return new Error(message);
+  }
+
+  function bridgeContext(host) {
+    const ctx = host.getBridgeContext(window);
+    if (ctx?.mode !== "full-web" || ctx.pluginId !== pluginID || !ctx.pluginRouteBase) {
+      throw stopBridge("CPAMP 插件连接不可用。请确认 CPA 支持插件路由（v8.1.29 起），并从插件菜单重新打开。");
+    }
+    return ctx;
+  }
+
+  async function bridgeFetch(host, url, options, headers) {
+    const ctx = bridgeContext(host);
+    const method = options.method || "GET";
+    const req = { method, headers, body: options.body, signal: options.signal };
+    if (url === configURL) {
+      req.target = "config";
+    } else {
+      if (!url.startsWith(prefix + "/v0/management/codex-reorder/")) throw new Error("不支持的插件接口");
+      req.target = "route";
+      req.path = url.slice(prefix.length);
+      if (url === refreshURL) req.timeoutMs = 60000;
+    }
+    let result = await host.request(window, req);
+    if (req.target === "route" && result.status === 409 && result.errorCode === "plugin_generation_mismatch") {
+      const refreshed = await host.refreshBridge?.(window, { observedGeneration: ctx.runtimeGeneration });
+      if (method !== "GET" || refreshed?.status !== "updated") {
+        throw new Error("CPA 插件已重载，请刷新页面核对状态后再操作");
+      }
+      bridgeContext(host);
+      result = await host.request(window, req);
+    }
+    const responseHeaders = new Headers(result.headers);
+    if (result.etag) responseHeaders.set("ETag", result.etag);
+    return new Response(result.body || null, { status: result.status, headers: responseHeaders });
+  }
+
   async function managementFetch(url, options = {}) {
-    if (!managementKey) throw new Error("请先连接 CPA");
+    if (!connection) throw new Error("请先连接 CPA");
     const current = session;
-    const headers = { Authorization: "Bearer " + managementKey, ...options.headers };
+    const { host, key } = connection;
+    const headers = { ...options.headers };
     if (options.body) headers["Content-Type"] = "application/json";
-    const resp = await fetch(url, { ...options, headers, redirect: "error" });
+    let resp;
+    if (host) {
+      try {
+        resp = await bridgeFetch(host, url, options, headers);
+      } catch (e) {
+        if (["unauthorized_caller", "bridge_unavailable", "route_revoked"].includes(e.code)) {
+          throw stopBridge("CPAMP 插件连接已失效，请从插件菜单重新打开。");
+        }
+        if (e.code === "route_not_declared") throw new Error("CPAMP 未获取此插件接口，请刷新插件列表后重新打开");
+        throw e;
+      }
+    } else {
+      headers.Authorization = "Bearer " + key;
+      resp = await fetch(url, { ...options, headers, redirect: "error" });
+    }
     if (current !== session) throw new Error("连接已变更");
     if (resp.status === 401 || resp.status === 403) {
+      if (host) throw stopBridge("CPAMP 管理访问被拒绝，请检查登录状态和管理权限后重新打开。");
       const message = resp.status === 401 ? "管理鉴权失败（401），请重新输入管理密钥" :
         "管理访问被拒绝（403），请检查访问权限或临时限制后重新连接";
       updateKey("");
@@ -1103,7 +1164,7 @@
       for (let i = 0; i < 30; i++) {
         await new Promise((r) => setTimeout(r, 500));
         await load(true);
-        if (!managementKey) return;
+        if (!connection) return;
         if (last && sameConfig(last.config, body)) {
           savedNote = "已保存并生效（" + new Date().toLocaleTimeString() + "）";
           if (draft) { draft = draftFromConfig(last.config); renderEditor(); }
@@ -1425,7 +1486,7 @@
       for (let i = 0; i < 30; i++) {
         await sleep(500);
         await load(true);
-        if (!managementKey) return;
+        if (!connection) return;
         if (last && sameWarmup(last.config.warmup, res.view)) {
           wsavedNote = "已保存并生效（" + new Date().toLocaleTimeString() + "）";
           if (wdraft) { wdraft = warmupDraftFrom(last.config.warmup); renderWarmupEditor(); }
@@ -1488,12 +1549,9 @@
     if (btn.id === "wDefault") { wdraft = Object.assign({ mode: wdraft.mode }, WARMUP_DEFAULT); return renderWarmupEditor(); }
   });
 
-  // Quota queries. The page asks the plugin which accounts to query, sends each
-  // query through CPA's own api-call (CPA fills in the account's token and uses
-  // the account's proxy_url), and hands the response back to the plugin. One
-  // account at a time, spaced out; nothing runs unless the button is clicked.
   const probeTargetsURL = prefix + "/v0/management/codex-reorder/probe-targets";
   const probeURL = prefix + "/v0/management/codex-reorder/probe";
+  const refreshURL = prefix + "/v0/management/codex-reorder/probe-refresh";
   const apiCallURL = prefix + "/v8/management/requests/api-call";
   const SKIP = { fresh: "10 分钟内已有数据", disabled: "已禁用", no_index: "CPA 未给出账号索引" };
   let probing = false;
@@ -1503,6 +1561,23 @@
     probing = on;
     $("probeAll").disabled = on;
     document.querySelectorAll("button[data-probe]").forEach((b) => { b.disabled = on; });
+  }
+
+  async function refreshThroughPlugin(t) {
+    let resp;
+    try {
+      resp = await managementFetch(refreshURL, {
+        method: "POST", body: JSON.stringify({ auth_id: t.auth_id }),
+      });
+    } catch (e) {
+      if (["request_timeout", "request_failed"].includes(e.code)) return { transient: "额度查询连接失败或超时" };
+      throw e;
+    }
+    const data = await resp.json().catch(() => null);
+    if (resp.status >= 500) return { transient: data?.error || "CPA 暂时无法查询额度" };
+    if (resp.status === 400) return { error: data?.error || "账号已移除或不可用" };
+    if (!resp.ok || typeof data?.ok !== "boolean") throw new Error(data?.error || "额度查询失败，HTTP " + resp.status);
+    return { error: data.ok ? "" : data.error || "额度解析失败" };
   }
 
   // The outer HTTP response belongs to CPA. Only attribute a valid upstream
@@ -1553,7 +1628,7 @@
   }
 
   async function runProbe(onlyID) {
-    if (probing || !managementKey) return;
+    if (probing || !connection) return;
     const current = session;
     setProbing(true);
     const log = $("probeLog"), status = $("probeStatus");
@@ -1577,7 +1652,7 @@
         if (current !== session) throw new Error("连接已变更");
         remaining--;
         status.textContent = `正在查询 ${todo.length - remaining}/${todo.length}：${t.name}`;
-        const { error, transient } = await queryOne(plan, t, current);
+        const { error, transient } = connection.host ? await refreshThroughPlugin(t) : await queryOne(plan, t, current);
         if (error || transient) failures.push(`${t.name}：${error || transient}`);
         else success++;
         streak = transient ? streak + 1 : 0;
@@ -1708,13 +1783,13 @@
   let delay = 5000;
   function schedule() {
     clearTimeout(timer);
-    if (managementKey && !paused && !document.hidden && !loading) {
+    if (connection && !paused && !document.hidden && !loading) {
       timer = setTimeout(() => load(), delay);
     }
   }
 
   async function load(force = false) {
-    if (!managementKey || (!force && (paused || document.hidden || loading))) return;
+    if (!connection || (!force && (paused || document.hidden || loading))) return;
     clearTimeout(timer);
     loading = true;
     const serial = ++loadSerial;
@@ -1734,7 +1809,7 @@
       render(data);
       delay = 5000;
       $("connect").hidden = true;
-      $("disconnect").hidden = false;
+      $("disconnect").hidden = !!connection.host;
       $("status").textContent = "更新于 " + new Date().toLocaleTimeString();
     } catch (e) {
       if (serial !== loadSerial) return;
@@ -1756,6 +1831,7 @@
 
   $("connect").addEventListener("submit", (e) => {
     e.preventDefault();
+    if ($("connect").hidden) return;
     const v = $("key").value.trim();
     if (!v) return;
     updateKey(v);
@@ -1764,6 +1840,7 @@
     load(true);
   });
   $("disconnect").addEventListener("click", () => {
+    if (!connection?.key) return;
     updateKey("");
     location.reload();
   });
@@ -1790,9 +1867,34 @@
     if (keyboardButton) $("accounts").querySelector(`[data-expand="${CSS.escape(id)}"]`)?.focus({preventScroll:true});
   });
 
-  try { managementKey = sessionStorage.getItem(KEY_STORAGE) || ""; }
-  catch { storageUnavailable(); }
-  if (managementKey) load();
+  async function connect() {
+    let parentHost;
+    try { if (window.parent !== window) parentHost = window.parent.__CPAMP_PLUGIN_HOST__; }
+    catch { /* A cross-origin CPA panel cannot expose a same-origin bridge. */ }
+    if (parentHost || document.querySelector("script[data-cpamp-plugin-route-shim]")) {
+      $("status").textContent = "正在连接 CPAMP…";
+      let ctx;
+      for (let i = 0; i < 60; i++) {
+        parentHost = window.parent.__CPAMP_PLUGIN_HOST__;
+        if (parentHost?.version === 1) ctx = parentHost.getBridgeContext(window);
+        if (ctx) break;
+        await sleep(50);
+      }
+      if (ctx?.mode !== "panel-lite") {
+        if (!ctx || typeof parentHost.request !== "function") throw new Error("CPAMP 桥接未就绪，请重新打开插件。");
+        connection = { host: parentHost };
+        return load();
+      }
+    }
+    try {
+      const key = sessionStorage.getItem(KEY_STORAGE);
+      if (key) connection = { key };
+    } catch { storageUnavailable(); }
+    $("status").textContent = "";
+    $("connect").hidden = false;
+    if (connection) await load();
+  }
+  connect().catch(e => stopBridge(e.message));
 })();
 </script>
 </body>
