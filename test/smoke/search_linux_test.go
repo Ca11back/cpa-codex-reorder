@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -72,8 +74,9 @@ plugins:
 		r, _ := http.NewRequest(http.MethodGet, base+"/v1/models", nil)
 		r.Header.Set("Authorization", "Bearer "+clientKey)
 		if resp, err := http.DefaultClient.Do(r); err == nil {
+			models, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			if resp.StatusCode == 200 && len(state(base).Accounts) == 2 {
+			if resp.StatusCode == http.StatusOK && bytes.Contains(models, []byte(`"`+model+`"`)) && len(state(base).Accounts) == 2 {
 				break
 			}
 		}
@@ -87,7 +90,7 @@ plugins:
 		if i == 1 {
 			path = "/backend-api/codex/alpha/search"
 		}
-		code, _ := do("POST", base+path, key, `{"model":"gpt-5.6-sol","id":"search-session","commands":{"search_query":[{"q":"mock"}]}}`)
+		code, _ := do("POST", base+path, key, `{"model":"`+model+`","id":"search-session","commands":{"search_query":[{"q":"mock"}]}}`)
 		if code != 502 {
 			t.Fatalf("expected local proxy rejection, got %d", code)
 		}
